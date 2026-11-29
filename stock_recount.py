@@ -27,6 +27,7 @@
 Колонку «Виділено за передзамовленням» не чіпаємо НІКОЛИ: це ваша домовленість
 із дропшипером, бот її не рахує. «Доступно» теж — там формула F−G−H.
 """
+import asyncio
 import logging
 
 import article_key
@@ -137,13 +138,22 @@ def report(data: dict) -> list:
     return lines
 
 
+_recount_lock = asyncio.Lock()
+
+
 async def run(write: bool = False):
+    """Серіалізувати перерахунки, щоб паралельні замовлення не перезаписали свіжі числа."""
+    async with _recount_lock:
+        return await _run(write)
+
+
+async def _run(write: bool = False):
     """Перерахувати (і за потреби записати). Повертає (звіт, скільки, помилка)."""
     import sheets_api
     if not sheets_api.enabled():
         return [], 0, ("перерахунок працює лише з прямим доступом до таблиці "
                        "(ORDERS_SHEET_ID) — перевірте /sheetcheck")
-    orders_rows, err = await sheets_api.read_orders(0, 1000)
+    orders_rows, err = await sheets_api.read_orders(0, None)
     if err:
         return [], 0, err
     stock_rows, err = await sheets_api.read_stock()
