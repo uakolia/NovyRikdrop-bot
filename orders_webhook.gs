@@ -347,10 +347,7 @@ function stockOp_(type, data) {
     var available = allocated - reserved - delivered;
 
     if (type === "reserve") {
-      if (qty > available) {
-        return json_({ ok: false, error: "not enough", available: available,
-                       requested: qty });
-      }
+      // Персональне передзамовлення — лічильник; F-G-H може бути від'ємним.
       reserved += qty;
     } else if (type === "receive") {
       if (qty > reserved) {
@@ -491,13 +488,8 @@ function stockOpMany_(op, data) {
     // 2) перевірити по кожному рядку, порівнюючи з тим, що було ДО запиту
     for (var p = 0; p < planned.length; p++) {
       var st = planned[p];
-      if (op === "reserve") {
-        var free = st.allocated - st.wasReserved - st.delivered;
-        if (st.asked > free) {
-          missing.push({ article: st.article, available: free,
-                         requested: st.asked });
-        }
-      } else if (st.asked > st.wasReserved) {
+      // Резерв може перевищувати передзамовлення; зняття резерву — ні.
+      if (op !== "reserve" && st.asked > st.wasReserved) {
         missing.push({ article: st.article, reserved: st.wasReserved,
                        requested: st.asked });
       }
