@@ -441,8 +441,8 @@ async def write_stock_counts(fixes: list):
     return len(data) // 3, None
 
 
-async def read_orders(user_id, limit: int = 10):
-    """Останні замовлення дропшипера; user_id 0/None — усі."""
+async def read_orders(user_id, limit: int | None = 10):
+    """Останні замовлення дропшипера; user_id 0/None — усі; limit=None — без ліміту."""
     try:
         rows = await _order_rows()
     except ApiError as e:
@@ -453,7 +453,7 @@ async def read_orders(user_id, limit: int = 10):
         if want and _as_id(r.get("dropshipper_id")) != want:
             continue
         out.append(r)
-        if len(out) >= limit:
+        if limit is not None and len(out) >= limit:
             break
     return out, None
 
@@ -841,6 +841,8 @@ async def stock_op_many(op: str, user_id, items: list[dict]):
     want = [{"article": str(i["article"]), "qty": int(i["qty"])} for i in items]
     if not want:
         return {"ok": True, "items": []}, None
+    if any(i["qty"] <= 0 for i in want):
+        return {"ok": False, "error": "qty must be > 0"}, "qty must be > 0"
 
     async with _stock_lock():
         def read():
@@ -885,12 +887,9 @@ async def stock_op_many(op: str, user_id, items: list[dict]):
         # 2) перевірити все до першого запису
         missing = []
         for st in planned.values():
-            if kind == "reserve":
-                free = st["allocated"] - st["reserved"] - st["delivered"]
-                if st["asked"] > free:
-                    missing.append({"article": st["article"], "available": free,
-                                    "requested": st["asked"]})
-            elif st["asked"] > st["reserved"]:
+            # Персональний баланс F-G-H може бути від'ємним.
+            # Знімати більше фактичного резерву все ще заборонено.
+            if kind != "reserve" and st["asked"] > st["reserved"]:
                 missing.append({"article": st["article"],
                                 "reserved": st["reserved"],
                                 "requested": st["asked"]})
