@@ -225,7 +225,13 @@ async def show_qty(target, state: FSMContext):
     in_cart = cart_qty(cart_of(data), v["article"])
     left_line = ""
     if left is not None:
-        left_line = f"Доступно: <b>{left} шт</b>\n"
+        personal = stock.has_row(_uid(target), v["article"])
+        if personal:
+            left_line = f"Залишок передзамовлення: <b>{left} шт</b>\n"
+            if left <= 0:
+                left_line += "Можна замовити понад передзамовлення.\n"
+        else:
+            left_line = f"Доступно: <b>{left} шт</b>\n"
         if in_cart:
             left_line += f"У кошику вже: {in_cart} шт\n"
     await _send(target,
@@ -418,7 +424,8 @@ async def cart_lines(user_id, cart) -> list[str]:
                 f"    <code>{it['article']}</code> × {it['qty']} = {price} грн")
         left = await stock.available(user_id, it["article"])
         if left is not None:
-            line += f" (доступно {left})"
+            label = "залишок передзамовлення" if stock.has_row(user_id, it["article"]) else "доступно"
+            line += f" ({label}: {left} шт)"
         if it.get("unit_sale_price"):
             unit = int(it["unit_sale_price"])
             line += f"\n    Продаж: {unit} грн/шт.; сума: {unit*int(it['qty'])} грн"
@@ -427,10 +434,10 @@ async def cart_lines(user_id, cart) -> list[str]:
 
 
 async def cart_shortage(user_id, cart) -> list[dict]:
-    """Позиції, яких не вистачає прямо зараз: [{article, available, requested}]."""
+    """Перевіряємо лише складські ліміти; персональний баланс може бути від'ємним."""
     short = []
     for it in cart:
-        left = await stock.available(user_id, it["article"])
+        left = await stock.order_limit(user_id, it["article"])
         if left is not None and int(it["qty"]) > left:
             short.append({"article": it["article"], "available": left,
                           "requested": int(it["qty"])})
@@ -596,9 +603,9 @@ async def pick_qty(cb: CallbackQuery, state: FSMContext):
     article = data["article"]
     cart = cart_of(data)
 
-    # залишок перевіряємо разом із тим, що вже лежить у кошику: інакше дві
-    # порції по 10 обійшли б ліміт у 15
-    left = await stock.available(cb.from_user.id, article)
+    # Персональні передзамовлення не обмежують продаж; складський ліміт
+    # перевіряємо разом із кількістю, що вже лежить у кошику.
+    left = await stock.order_limit(cb.from_user.id, article)
     already = cart_qty(cart, article)
     if left is not None and already + qty > left:
         await cb.answer()
@@ -1058,7 +1065,7 @@ async def _finalize_inner(target, state: FSMContext, *, proof_file_id,
     if to_reserve:
         res, res_err = await stock.reserve_many(user.id, to_reserve)
         if res_err == "not enough":
-            # єдина причина справді скасувати: товару фізично немає
+            # Старий вебхук може ще відхиляти резерв понад передзамовлення.
             await out.edit_text(stock.not_enough_text((res or {}).get("items") or []))
             await _tell_admin(out.bot,
                               f"⚠️ Резерв не пройшов (замовлення №"
@@ -1222,6 +1229,23 @@ async def _record_order(out, user, rows, address_line: str, proof_file_id,
               f"💳 {head['payment']}"]
     await out.edit_text("\n".join(lines) + ttn_note + tail,
                         reply_markup=kb.main_menu(user.id))
+
+    # Без приростів: перерахунок лише після успішного запису замовлення.
+    # Періодичний перерахунок залишається запасним шляхом.
+    if (not sheet_err and config.STOCK_RECOUNT and not stock.writes_enabled()
+            and any(stock.has_row(user.id, row["article"]) for row in rows)):
+        try:
+            import stock_recount
+            _, _, err = await stock_recount.run(write=True)
+            if err:
+                log.warning("Перерахунок після замовлення: %s", err)
+            else:
+                stock.invalidate()
+                _, refresh_err = await stock.refresh()
+                if refresh_err:
+                    log.warning("Оновлення залишків після замовлення: %s", refresh_err)
+        except Exception:
+            log.exception("Не вдалося оновити залишки після прийнятого замовлення")
 
 # Register optional AI handlers as a child router. Do not edit main.py:
 # install_solution.py pins main.py's Git blob hash during Docker builds.
