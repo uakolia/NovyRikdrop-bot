@@ -259,6 +259,19 @@ async def available(user_id, article: str) -> int | None:
     return _int(row.get("available"))
 
 
+async def order_limit(user_id, article: str) -> int | None:
+    """Передзамовлення — облік, а не ліміт продажу. Складський залишок — ліміт."""
+    row = await row_for(user_id, article)
+    return None if row is not None else sheet_stock(article)
+
+
+def balance_label(left: int, personal: bool) -> str:
+    """Не приховувати нуль і від'ємний персональний баланс."""
+    if not personal:
+        return "немає" if left <= 0 else f"{left} шт"
+    return f"{left} шт" if left >= 0 else f"{left} шт (понад передзамовлення)"
+
+
 async def display_name(user_id, article: str) -> str:
     """«Персональна назва» дропшипера або "" — назва вже містить розмір."""
     row = await row_for(user_id, article)
