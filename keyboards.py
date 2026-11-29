@@ -70,7 +70,7 @@ def variants_kb(cat_idx: int, model_idx: int, user_id: int | None = None):
         # залишок показуємо лише там, де він ведеться (C5: решта — як раніше)
         left = stock.cached_available(user_id, v["article"])
         if left is not None:
-            label += f" · {'немає' if left <= 0 else str(left) + ' шт'}"
+            label += " · " + stock.balance_label(left, stock.has_row(user_id, v["article"]))
         rows.append([InlineKeyboardButton(text=label, callback_data=f"var:{i}")])
     rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="back:variant"),
                  InlineKeyboardButton(text="✖️ Скасувати", callback_data="order:cancel")])
