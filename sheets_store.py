@@ -445,3 +445,20 @@ async def fetch_max_order_no():
         return int((data or {}).get("max") or 0), None
     except (TypeError, ValueError):
         return 0, "невірна відповідь"
+
+
+async def receipt_answer(user_id: int, choice: str | None = None):
+    # Older webhooks interpret unknown POST types as orders. Verify support first.
+    args = {"what": "receipt_profile", "id": str(user_id)}
+    data, err = await _get(args)
+    if err or not isinstance(data, dict) or data.get("answer") not in ("", "yes", "no"):
+        return None, err or NEED_UPDATE
+    if choice is None or data["answer"]:
+        return data["answer"], None
+    if choice not in ("yes", "no"):
+        raise ValueError("Invalid receipt answer")
+    data, err = await _post({"type": "receipt_profile", "tg_id": str(user_id),
+                             "answer": choice})
+    if err or not isinstance(data, dict) or data.get("answer") not in ("yes", "no"):
+        return None, err or NEED_UPDATE
+    return data["answer"], None

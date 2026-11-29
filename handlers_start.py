@@ -3,7 +3,9 @@ from aiogram import F, Router
 from aiogram.filters import CommandStart
 from aiogram.types import CallbackQuery, Message
 
-import config, keyboards as kb, storage
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+import config, keyboards as kb, sheets_store, storage
 
 router = Router()
 
@@ -54,3 +56,29 @@ async def cmd_start(msg: Message):
 async def cb_help(cb: CallbackQuery):
     await cb.message.answer(HELP, disable_web_page_preview=True)
     await cb.answer()
+
+
+@router.callback_query(F.data.in_({"profile:receipts", "receipt:yes", "receipt:no"}))
+async def receipt_profile(cb: CallbackQuery):
+    await cb.answer()
+    if cb.message.chat.type != "private":
+        await cb.message.answer("Відкрийте профіль в особистому чаті з ботом.")
+        return
+    choice = cb.data.split(":")[1] if cb.data.startswith("receipt:") else None
+    answer, err = await sheets_store.receipt_answer(cb.from_user.id, choice)
+    if err:
+        await cb.message.answer("Профіль тимчасово недоступний. Спробуйте ще раз.")
+    elif answer:
+        label = "Так, видаю" if answer == "yes" else "Ні, не видаю"
+        await cb.message.answer(f"👤 Мій профіль\nВи видаєте чеки покупцеві? — {label}.")
+    else:
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="Так, видаю", callback_data="receipt:yes"),
+            InlineKeyboardButton(text="Ні, не видаю", callback_data="receipt:no"),
+        ]])
+        await cb.message.answer(
+            "<b>Ви видаєте чеки покупцеві?</b>\n\n"
+            "Підкажіть, будь ласка, чи Ви самі надсилаєте покупцеві фіскальний чек "
+            "за ялинку. Якщо чек має видати мій ФОП, я оформлю його через Checkbox. "
+            "Важливо знати, кому покупець заплатив і яку суму.\n\n"
+            "Достатньо відповісти один раз.", reply_markup=keyboard)
