@@ -43,6 +43,7 @@ class Order(StatesGroup):
     flat = State()
     confirm = State()
     payment_proof = State()
+    prepaid_recipient = State()
 
 
 # з якого кроку куди веде «⬅️ Назад»
@@ -444,6 +445,56 @@ async def cart_shortage(user_id, cart) -> list[dict]:
     return short
 
 
+PREPAID_RECIPIENTS = {
+    "fop": "ФОП Гордійчук Микола Сергійович",
+    "other": "Інша картка",
+}
+
+
+def recipient_note(data):
+    if not data.get("prepaid"):
+        return ""
+    label = PREPAID_RECIPIENTS.get(data.get("prepaid_recipient"))
+    return f"Отримувач передплати: {label} ({data['prepaid']} грн)." if label else ""
+
+
+def receipt_summary(data):
+    cod = int(data.get("cod_amount") or 0)
+    prepaid = int(data.get("prepaid") or 0) if data.get("prepaid_recipient") == "fop" else 0
+    total = f"{cod + prepaid:,}".replace(",", " ")
+    if cod:
+        return f"🧾 Сума для чека ФОП при отриманні ялинки: <b>{total} грн</b>."
+    if prepaid:
+        return f"🧾 Сума для чека ФОП за передплатою: <b>{total} грн</b>."
+    return "🧾 За цим замовленням оплати покупця на ФОП не вказано."
+
+
+async def ask_recipient(target, state, data):
+    await state.set_state(Order.prepaid_recipient)
+    buttons = [[InlineKeyboardButton(text=label, callback_data=f"recipient:{key}")]
+               for key, label in PREPAID_RECIPIENTS.items()]
+    buttons.append([InlineKeyboardButton(text="✖️ Скасувати", callback_data="order:cancel")])
+    await _send(target, f"Куди покупець переказав {data['prepaid']} грн?\n\n"
+                "Оберіть рахунок ФОП або іншу картку. Це допоможе визначити, "
+                "чи враховувати цю оплату в чеку ФОП.",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+
+
+@router.callback_query(F.data.in_({"recipient:fop", "recipient:other"}), Order.prepaid_recipient)
+async def select_recipient(cb: CallbackQuery, state: FSMContext):
+    await state.update_data(prepaid_recipient=cb.data.split(":")[1])
+    await cb.answer()
+    await show_confirm(cb, state)
+
+
+@router.callback_query(F.data == "recipient:edit", Order.confirm)
+async def edit_recipient(cb: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    await cb.answer()
+    if data.get("prepaid"):
+        await ask_recipient(cb, state, data)
+
+
 async def show_confirm(target, state: FSMContext):
     data = await state.get_data()
     uid = _uid(target)
@@ -461,6 +512,14 @@ async def show_confirm(target, state: FSMContext):
                          for i, c in enumerate(cart)]))
         return
 
+    note = recipient_note(data)
+    if data.get("prepaid") and not note:
+        return await ask_recipient(target, state, data)
+    keyboard = (kb.ai_confirm_kb(config.AI_ORDER_DRY_RUN) if data.get("ai_draft")
+                else kb.confirm_kb())
+    if note:
+        keyboard.inline_keyboard.insert(1, [InlineKeyboardButton(
+            text="✏️ Змінити отримувача оплати", callback_data="recipient:edit")])
     total = f"{cart_total(uid, cart):,}".replace(",", " ")
     lines = ["📋 <b>Перевірте замовлення</b>\n"]
     lines += await cart_lines(uid, cart)
@@ -470,14 +529,15 @@ async def show_confirm(target, state: FSMContext):
     await _send(target,
                 "\n".join(lines) +
                 f"\n\n💰 <b>Разом: {total} грн</b>\n"
-                f"{_payment_lines(data)}\n\n"
+                f"{_payment_lines(data)}\n"
+                f"{note}\n"
                 f"👤 {data['fio']}\n"
                 f"📞 {data['phone']}\n"
                 f"{_address_line(data)}"
                 f"{tail}\n\n"
+                f"{receipt_summary(data)}\n\n"
                 "Все вірно?",
-                reply_markup=(kb.ai_confirm_kb(config.AI_ORDER_DRY_RUN) if data.get("ai_draft")
-                              else kb.confirm_kb()))
+                reply_markup=keyboard)
 
 
 async def show_payment_proof(target, state: FSMContext):
@@ -641,7 +701,7 @@ async def pick_payment(cb: CallbackQuery, state: FSMContext):
     cart = [dict(c) for c in cart_of(data)]
     for c in cart:
         c.pop("unit_sale_price", None)
-    await state.update_data(cart=cart, sale_price_idx=0, sale_price=0, prepaid=0, cod_amount=0)
+    await state.update_data(cart=cart, sale_price_idx=0, sale_price=0, prepaid=0, cod_amount=0, prepaid_recipient=None)
     await state.update_data(payment=payment)
     # ціну продажу питаємо в будь-якому разі: вона йде в накладну як оцінена
     # вартість (страхова сума), а не лише для розрахунку післяплати
@@ -992,6 +1052,8 @@ async def _finalize(target, state: FSMContext, *, proof_file_id, create_ttn: boo
 async def _finalize_inner(target, state: FSMContext, *, proof_file_id,
                           create_ttn: bool):
     data = await state.get_data()
+    if data.get("prepaid") and not recipient_note(data):
+        return await ask_recipient(target, state, data)
     user = target.from_user
     cart = cart_of(data)
     if not cart:
@@ -1040,7 +1102,8 @@ async def _finalize_inner(target, state: FSMContext, *, proof_file_id,
             "size": catalog.size_label(v),
             "qty": qty,
             "price_drop": int(catalog.drop_price(v, user.id) * qty),
-            "comment": order_pricing.sale_comment(it["unit_sale_price"], qty),
+            "comment": order_pricing.keep_comment(
+                order_pricing.sale_comment(it["unit_sale_price"], qty), recipient_note(data)),
         })
     rows = orders.new_rows(items, **common)
     if not create_ttn:

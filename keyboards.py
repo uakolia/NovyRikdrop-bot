@@ -17,6 +17,7 @@ def main_menu(user_id: int | None = None):
         rows.append([InlineKeyboardButton(text=label, callback_data="ai:new")])
     return InlineKeyboardMarkup(inline_keyboard=rows + [
         [InlineKeyboardButton(text="📋 Мої замовлення", callback_data="my:orders")],
+        [InlineKeyboardButton(text="👤 Мій профіль", callback_data="profile:receipts")],
         [InlineKeyboardButton(text="ℹ️ Допомога", callback_data="help")],
         [InlineKeyboardButton(text="✍️ Повідомити про проблему",
                               callback_data="support:new")],
