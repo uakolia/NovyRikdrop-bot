@@ -54,6 +54,64 @@ async def find_order(order_no: str, limit: int = 200):
     return mine
 
 
+_PLACE_TYPE = re.compile(
+    r"^(місто|селище міського типу|селище|село|смт|с-ще|м|с)(?:\.\s*,?\s*|,\s*|\s+)", re.I)
+_TYPE_NAMES = {"м": "місто", "с": "село", "смт": "селище міського типу", "с-ще": "селище"}
+
+
+def _city_parts(label):
+    value = " ".join(label.casefold().replace("’", "'").replace("ʼ", "'").split())
+    prefix = _PLACE_TYPE.match(value)
+    kind = ""
+    if prefix:
+        kind = _TYPE_NAMES.get(prefix[1], prefix[1])
+        value = value[prefix.end():]
+    name, *details = (part.strip() for part in value.split(","))
+    return kind, name, details
+
+
+def _city_matches(city, wanted):
+    kind, name, details = wanted
+    candidate_kind, _, _ = _city_parts(city.get("label") or "")
+    if _city_parts(city["name"])[1] != name or (kind and candidate_kind and kind != candidate_kind):
+        return False
+    area = re.sub(r"\s+(область|обл\.?)$", "", (city.get("area") or "").casefold().strip())
+    district = re.sub(r"\s+(район|р-н\.?)$", "", (city.get("region") or "").casefold().strip())
+    for detail in details:
+        if re.search(r"\s+(область|обл\.?)$", detail):
+            if detail.rsplit(" ", 1)[0] != area:
+                return False
+        elif re.search(r"\s+(район|р-н\.?)$", detail):
+            if detail.rsplit(" ", 1)[0] != district:
+                return False
+        elif not detail or detail not in (area, district):
+            return False
+    return True
+
+
+async def _resolve_city(np, label):
+    wanted = _city_parts(label)
+    page = 1
+    matches = {}
+    suggestions = []
+    while True:
+        result = await np.search_city_page(wanted[1], page=page, limit=50)
+        for city in result["cities"]:
+            if len(suggestions) < 5:
+                suggestions.append(city.get("label") or city["name"])
+            if _city_matches(city, wanted):
+                identity = (city.get("settlement_ref") or "", city["ref"])
+                matches[identity] = city
+        if not result["has_next"] or len(matches) > 1:
+            break
+        page += 1
+    if len(matches) == 1:
+        return next(iter(matches.values()))
+    reason = "знайдено кілька збігів" if matches else "немає точного збігу"
+    raise RetryError(f"місто «{label}»: {reason}. НП пропонує: "
+                     + (", ".join(suggestions) or "нічого"))
+
+
 async def resolve_destination(rows):
     """(city_ref, warehouse_ref, опис) за назвами з таблиці."""
     import novaposhta as np
@@ -70,13 +128,7 @@ async def resolve_destination(rows):
     if not city_name:
         raise RetryError("у замовленні не вказано місто")
 
-    cities = await np.search_cities(city_name, limit=10)
-    exact = [c for c in cities if c["name"].strip().lower() == city_name.lower()]
-    if len(exact) != 1:
-        found = ", ".join(f"{c['name']} ({c['area']})" for c in cities[:5])
-        raise RetryError(f"місто «{city_name}» не знайшлося однозначно. "
-                         f"НП пропонує: {found or 'нічого'}")
-    city = exact[0]
+    city = await _resolve_city(np, city_name)
 
     number = re.sub(r"\D", "", wh_text.split(":")[0])   # «Відділення №1: …» → 1
     if not number:
