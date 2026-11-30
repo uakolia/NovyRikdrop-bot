@@ -458,6 +458,17 @@ def recipient_note(data):
     return f"Отримувач передплати: {label} ({data['prepaid']} грн)." if label else ""
 
 
+def receipt_summary(data):
+    cod = int(data.get("cod_amount") or 0)
+    prepaid = int(data.get("prepaid") or 0) if data.get("prepaid_recipient") == "fop" else 0
+    total = f"{cod + prepaid:,}".replace(",", " ")
+    if cod:
+        return f"🧾 Сума для чека ФОП при отриманні ялинки: <b>{total} грн</b>."
+    if prepaid:
+        return f"🧾 Сума для чека ФОП за передплатою: <b>{total} грн</b>."
+    return "🧾 За цим замовленням оплати покупця на ФОП не вказано."
+
+
 async def ask_recipient(target, state, data):
     await state.set_state(Order.prepaid_recipient)
     buttons = [[InlineKeyboardButton(text=label, callback_data=f"recipient:{key}")]
@@ -524,6 +535,7 @@ async def show_confirm(target, state: FSMContext):
                 f"📞 {data['phone']}\n"
                 f"{_address_line(data)}"
                 f"{tail}\n\n"
+                f"{receipt_summary(data)}\n\n"
                 "Все вірно?",
                 reply_markup=keyboard)
 
