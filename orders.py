@@ -174,7 +174,8 @@ def admin_text_multi(rows: list[dict]) -> str:
               "",
               f"Дропшипер: {head['dropshipper']} (id {head['dropshipper_id']})"]
     if head.get("due_amount"):
-        pf = {"надіслано": "📸 чек надіслано", "очікується": "⏳ чек не надіслано"}
+        pf = {"надіслано": "📸 скрін додано", "скрін додано": "📸 скрін додано",
+              "очікується": "⏳ очікуємо скрін", "очікуємо скрін": "⏳ очікуємо скрін"}
         lines.append(f"🏦 На рахунок: <b>{head['due_amount']} грн</b> · "
                      f"{pf.get(head.get('payment_proof'), '—')}")
     comments = [r["comment"] for r in rows if r.get("comment")]
@@ -207,7 +208,8 @@ def admin_text(order: dict) -> str:
     if order.get("ttn"):
         lines.append(f"📦 ТТН: <code>{order['ttn']}</code>")
     if order.get("due_amount"):
-        pf = {"надіслано": "📸 чек надіслано", "очікується": "⏳ чек не надіслано"}
+        pf = {"надіслано": "📸 скрін додано", "скрін додано": "📸 скрін додано",
+              "очікується": "⏳ очікуємо скрін", "очікуємо скрін": "⏳ очікуємо скрін"}
         lines.append(f"🏦 На рахунок: <b>{order['due_amount']} грн</b> · "
                      f"{pf.get(order.get('payment_proof'), '—')}")
     if order.get("comment"):

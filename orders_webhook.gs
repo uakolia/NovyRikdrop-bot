@@ -28,7 +28,7 @@ var ORDER_HEADERS = ["№", "Дата", "Джерело", "ID дропшипер
   "Артикул", "Товар", "Розмір", "К-сть", "Дроп-ціна", "Оплата",
   "ПІБ отримувача", "Телефон", "Місто", "Відділення / адреса", "ТТН", "Статус",
   "Коментар", "Ціна продажу", "Передплата", "При отриманні", "Доставка",
-  "На рахунок", "Чек",
+  "На рахунок", "Скрін оплати",
   // нові колонки додаються ЛИШЕ в кінець, інакше поїдуть наявні дані
   "Статус Nova Poshta", "Оновлено"];
 
@@ -132,7 +132,8 @@ function ensureHeaders_(sh, headers) {
   if (sh.getLastRow() === 0) return;                 // порожній аркуш — шапку вже поставив sheet_
   var row = sh.getRange(1, 1, 1, headers.length).getValues()[0];
   for (var i = 0; i < headers.length; i++) {
-    if (String(row[i] || "").trim() === "") {
+    var legacyProof = headers === ORDER_HEADERS && headers[i] === "Скрін оплати" && row[i] === "Чек";
+    if (legacyProof || String(row[i] || "").trim() === "") {
       sh.getRange(1, i + 1).setValue(headers[i]).setFontWeight("bold");
     }
   }
@@ -202,6 +203,8 @@ function doPost(e) {
   if (!data || !authorized_(data.secret)) return unauthorized_();
   delete data.secret;
   var type = data.type || "order";
+
+  if (type === "receipt_profile") return receiptProfile_(data.tg_id, data.answer);
 
   if (type === "dropshipper") {
     var sh = sheet_(DROPS_SHEET, DROP_HEADERS);
@@ -662,11 +665,31 @@ function readMaxOrderNo_() {
   return max;
 }
 
+function receiptProfile_(id, answer) {
+  if (!/^\d+$/.test(String(id)) ||
+      (answer !== undefined && answer !== "yes" && answer !== "no")) {
+    return json_({error: "invalid profile"});
+  }
+  var props = PropertiesService.getScriptProperties();
+  var key = "receipt_profile_" + id;
+  if (answer === undefined) return json_({answer: props.getProperty(key) || ""});
+  var lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    var saved = props.getProperty(key);
+    if (!saved) props.setProperty(key, answer);
+    return json_({answer: saved || answer});
+  } finally {
+    lock.releaseLock();
+  }
+}
+
 function doGet(e) {
   if (!authorized_(e && e.parameter && e.parameter.secret)) return unauthorized_();
   var what = (e && e.parameter && e.parameter.what) || "";
 
   // усе, що потрібно боту при старті й у циклі оновлення, за одне виконання
+  if (what === "receipt_profile") return receiptProfile_(e.parameter.id);
   if (what === "bootstrap") {
     return json_({
       dropshippers: readDropshippers_(),

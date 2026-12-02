@@ -306,7 +306,7 @@ async def to_confirmation(target, state, city, warehouse):
     p = (await state.get_data())["ai_plan"]
     await state.update_data(
         cart=p["cart"], payment=p["payment"], sale_price=p["sale_price"],
-        prepaid=p["prepaid"], cod_amount=p["cod_amount"],
+        prepaid=p["prepaid"], cod_amount=p["cod_amount"], prepaid_recipient=None,
         fio=p["fio"], fname=p["fname"], lname=p["lname"], mname=p["mname"],
         phone=p["phone"], city=city, warehouse=warehouse, to_door=False,
     )
