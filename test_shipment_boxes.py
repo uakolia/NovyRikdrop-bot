@@ -71,6 +71,30 @@ class PackagingTests(unittest.TestCase):
             self.assertAlmostEqual(float(captured["Weight"]), 30)
             self.assertAlmostEqual(float(captured["VolumeGeneral"]), .547)
             self.assertEqual(captured["AfterpaymentOnGoodsCost"], "50")
+            attempts = []
+            async def reject_once(model, method, props):
+                attempts.append(dict(props))
+                if len(attempts) == 1:
+                    raise np.NPError("Recipient Warehouse max allowed Height is 120")
+                return [{"IntDocNumber": "RETRY-TEST"}]
+            np._call = reject_once
+            args["fallback_volume"] = boxes.catalog_volume([({"volume_m3": "0,28"}, 2), ({"volume_m3": 0.1}, 1)])
+            self.assertEqual(asyncio.run(np.create_ttn(**args))["ttn"], "RETRY-TEST")
+            self.assertEqual(len(attempts), 2)
+            self.assertNotIn("OptionsSeat", attempts[1])
+            self.assertAlmostEqual(float(attempts[1]["VolumeGeneral"]), 0.66)
+            for key in attempts[0].keys() - {"OptionsSeat", "VolumeGeneral"}:
+                self.assertEqual(attempts[0][key], attempts[1][key])
+            self.assertIsNone(boxes.catalog_volume([({"volume_m3": 0.28}, 1), ({}, 1)]))
+            for error in ["Too many requests", "Recipient Warehouse max allowed Height is 120; other error"]:
+                attempts.clear()
+                async def fail(model, method, props):
+                    attempts.append(props)
+                    raise np.NPError(error)
+                np._call = fail
+                with self.assertRaises(np.NPError):
+                    asyncio.run(np.create_ttn(**args))
+                self.assertEqual(len(attempts), 1)
             args["options_seat"] = None
             with self.assertRaises(np.NPError):
                 asyncio.run(np.create_ttn(**args))

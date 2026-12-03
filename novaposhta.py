@@ -297,7 +297,8 @@ async def create_ttn(*, recipient_city_ref: str, recipient_warehouse_ref: str,
                      weight: float, volume: float | None, seats: int = 1,
                      cod_amount: float = 0, to_door: bool = False,
                      street_ref: str = "", building: str = "", flat: str = "",
-                     options_seat: list[dict] | None = None):
+                     options_seat: list[dict] | None = None,
+                      fallback_volume: float | None = None):
     """Створити ТТН. cod_amount > 0 додає «Контроль оплати» на цю суму.
 
     Повертає {ttn, ref, cost_delivery, estimated_date}.
@@ -359,7 +360,21 @@ async def create_ttn(*, recipient_city_ref: str, recipient_warehouse_ref: str,
     # Контроль оплати: клієнт платить суму у відділенні, НП переказує на IBAN
     if cod_amount and config.NP_PAYMENT_CONTROL:
         props["AfterpaymentOnGoodsCost"] = str(int(cod_amount))
-    data = await _call("InternetDocument", "save", props)
+    try:
+        data = await _call("InternetDocument", "save", props)
+    except NPError as exc:
+        # Only an explicit recipient dimension rejection is safe to retry.
+        # Carrier-approved aggregate mode: no fabricated dimensions.
+        import math
+        if (to_door or not fallback_volume or not math.isfinite(fallback_volume)
+                or fallback_volume <= 0 or not re.fullmatch(
+                    r"Recipient Warehouse max allowed (?:Height|Width|Length) is \d+(?:[.,]\d+)?",
+                    str(exc).strip(), re.I)):
+            raise
+        retry = dict(props)
+        retry.pop("OptionsSeat")
+        retry["VolumeGeneral"] = str(fallback_volume)
+        data = await _call("InternetDocument", "save", retry)
     doc = data[0]
     return {
         "ttn": doc.get("IntDocNumber"),

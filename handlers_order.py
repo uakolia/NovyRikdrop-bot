@@ -1149,6 +1149,7 @@ async def _create_ttn(rows, data, user, to_door: bool):
             volume=volume or None,
             seats=seats,
             options_seat=shipment["options_seat"],
+            fallback_volume=shipment_boxes.catalog_volume(items),
             cod_amount=data.get("cod_amount") or 0,
             to_door=to_door,
             street_ref=(data.get("street") or {}).get("ref", ""),

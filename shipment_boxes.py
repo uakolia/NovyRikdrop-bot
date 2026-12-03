@@ -1,5 +1,16 @@
 """Individual Nova Poshta places from existing dimensions (cm) and weights (kg)."""
 import re
+
+def catalog_volume(items):
+    """Total supplier volume (m3), or None when any item lacks a valid value."""
+    total = Decimal(0)
+    for item, qty in items:
+        volume = positive(item.get("volume_m3"))
+        if volume is None:
+            return None
+        total += volume * quantity(qty)
+    return float(total) if total > 0 else None
+
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 class PackagingError(ValueError):

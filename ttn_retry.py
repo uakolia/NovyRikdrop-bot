@@ -213,6 +213,7 @@ async def create_for_order(order_no: str, force: bool = False):
         volume=volume or None,
         seats=seats,
         options_seat=shipment["options_seat"],
+        fallback_volume=shipment_boxes.catalog_volume(packaging_items),
         cod_amount=_num(head.get("cod_amount")),
         to_door=False,
     )
