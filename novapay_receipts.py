@@ -1,6 +1,8 @@
 """Queue Checkbox delivery drafts only for payment control on an issued waybill."""
 import asyncio
 from contextlib import closing
+from decimal import Decimal
+import time
 import json
 import logging
 import os
@@ -14,7 +16,10 @@ API = "https://api.checkbox.ua/api/v1"
 
 
 def draft(rows, shipment):
-    amount = int(shipment["payment_control"]) * 100
+    kopecks = Decimal(str(shipment["payment_control"])) * 100
+    if kopecks <= 0 or kopecks != kopecks.to_integral_value():
+        raise ValueError("Некоректна сума контролю оплати")
+    amount = int(kopecks)
     ttn = str(shipment["ttn"])
     shares = order_pricing.allocate(amount, order_pricing.line_values(rows))
     goods = []
@@ -43,6 +48,7 @@ def database():
     db = sqlite3.connect(db_path("novapay-receipts.sqlite3"))
     db.execute("""CREATE TABLE IF NOT EXISTS drafts (
         ttn TEXT PRIMARY KEY, order_no TEXT UNIQUE, payload TEXT, state TEXT, provider_id TEXT)""")
+    db.execute("CREATE TABLE IF NOT EXISTS delivery_checks (ttn TEXT PRIMARY KEY, checked INTEGER)")
     return db
 
 
@@ -66,19 +72,31 @@ async def process(bot):
     import config
     with closing(database()) as db:
         row = db.execute("SELECT ttn, payload FROM drafts WHERE state='pending' ORDER BY rowid LIMIT 1").fetchone()
-        if not row:
+        delivery = db.execute("""SELECT d.ttn, d.payload, d.provider_id FROM drafts d
+            LEFT JOIN delivery_checks c ON c.ttn=d.ttn WHERE state='linked'
+            AND coalesce(c.checked,0) < ? ORDER BY coalesce(c.checked,0) LIMIT 1""",
+            (int(time.time())-300,)).fetchone()
+        if not row and not delivery:
             return False
-        ttn, payload = row
         headers = {"X-License-Key": os.environ["CHECKBOX_LICENSE_KEY"],
                    "X-Client-Name": "NovyRikdrop", "X-Client-Version": "1.0"}
         async with session().post(f"{API}/cashier/signinPinCode", headers=headers,
                                   json={"pin_code": os.environ["CHECKBOX_CASHIER_PIN"]}) as response:
             response.raise_for_status()
             headers["Authorization"] = "Bearer " + (await response.json())["access_token"]
+        if not row:
+            from receipt_delivery import send_ready
+            with db:
+                db.execute("INSERT OR REPLACE INTO delivery_checks VALUES (?,?)", (delivery[0],int(time.time())))
+            await send_ready(db, headers, delivery)
+            return True
+        ttn, payload = row
+        provider_payload = json.loads(payload)
+        provider_payload["receipt_body"]["delivery"] = {}
         with db:
             if not db.execute("UPDATE drafts SET state='sending' WHERE ttn=? AND state='pending'", (ttn,)).rowcount:
                 return True
-        async with session().post(f"{API}/ettn", headers=headers, json=json.loads(payload)) as response:
+        async with session().post(f"{API}/ettn", headers=headers, json=provider_payload) as response:
             response.raise_for_status()
             result = await response.json()
         if str(result.get("ettnNumber")) != ttn or not result.get("id") or result.get("totalSum") != json.loads(payload)["receipt_body"]["payments"][0]["value"]:
@@ -90,14 +108,22 @@ async def process(bot):
 
 async def run(bot):
     import config
+    from receipt_delivery import include_outstanding
+    next_scan = 0
     while True:
         try:
+            if time.monotonic() >= next_scan:
+                next_scan = time.monotonic() + 1800
+                try:
+                    await include_outstanding()
+                except Exception as exc:
+                    log.warning("Outstanding NovaPay scan: %s", type(exc).__name__)
             with closing(database()) as db:
                 # An interrupted/ambiguous POST must be reconciled before any repeat.
-                for ttn, in db.execute("SELECT ttn FROM drafts WHERE state='sending'").fetchall():
+                for ttn, in db.execute("SELECT ttn FROM drafts WHERE state IN ('sending','viber_sending')").fetchall():
                     if config.ADMIN_CHAT_ID:
                         await bot.send_message(config.ADMIN_CHAT_ID,
-                            f"⚠️ ТТН {ttn}: перевірте проєкт чека в Checkbox → Доставка. Автоповтор призупинено.")
+                            f"⚠️ ТТН {ttn}: перевірте Checkbox → Доставка та відправлення у SMS Club. Автоповтор призупинено.")
                         with db:
                             db.execute("UPDATE drafts SET state='review' WHERE ttn=?", (ttn,))
             busy = await process(bot)
