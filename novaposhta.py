@@ -379,6 +379,8 @@ async def create_ttn(*, recipient_city_ref: str, recipient_warehouse_ref: str,
     return {
         "ttn": doc.get("IntDocNumber"),
         "ref": doc.get("Ref"),
+        "payment_control": int(props.get("AfterpaymentOnGoodsCost", 0)),
+        "sender_phone": s["phone"],
         "cost_delivery": doc.get("CostOnSite"),
         "estimated_date": doc.get("EstimatedDeliveryDate"),
     }

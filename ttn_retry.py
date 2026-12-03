@@ -223,6 +223,15 @@ async def create_for_order(order_no: str, force: bool = False):
         r["status"] = "ТТН створено"
         r["warehouse"] = warehouse["name"]
         r["city"] = city["name"]
+    try:
+        import novapay_receipts
+        novapay_receipts.queue(rows, res)
+    except Exception as exc:
+        log.error("Checkbox queue failed for TTN %s: %s", res["ttn"], type(exc).__name__)
+        warning = "⚠️ Checkbox: перевірте проєкт чека вручну для ТТН " + str(res["ttn"])
+        for row in rows:
+            row["comment"] = order_pricing.keep_comment(row.get("comment"), warning)
+        res["receipt_warning"] = warning
     # запис ідемпотентний: рядки з тим самим номером і артикулом оновляться
     err = await sheets_store.push_order_rows(rows)
     if err:
@@ -236,6 +245,8 @@ def report(order_no: str, rows, res) -> str:
     """Текст для адміна."""
     lines = [f"✅ <b>Накладну для замовлення №{order_no} створено</b>",
              f"📦 ТТН: <code>{res['ttn']}</code>"]
+    if res.get("receipt_warning"):
+        lines.append(res["receipt_warning"])
     if res.get("estimated_date"):
         lines.append(f"🗓 Орієнтовна доставка: {res['estimated_date']}")
     if len(rows) > 1:

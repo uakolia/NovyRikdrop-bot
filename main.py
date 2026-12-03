@@ -155,6 +155,8 @@ async def main():
     # (для дропшипера це виглядало як «бот зламався»). Доступ працює й до
     # завантаження: storage.ensure_synced перечитує список при першому ж
     # натисканні незнайомця, а номер замовлення чекає storage.wait_seq_ready.
+    import novapay_receipts
+    receipt_worker = asyncio.create_task(novapay_receipts.run(bot))
     directory_task = asyncio.create_task(np_directory.run())
     loader = asyncio.create_task(startup_load())
     poller = asyncio.create_task(np_tracking.run_forever(bot))
@@ -172,6 +174,8 @@ async def main():
     try:
         await dp.start_polling(bot)
     finally:
+        receipt_worker.cancel()
+        await asyncio.gather(receipt_worker, return_exceptions=True)
         directory_task.cancel()
         await asyncio.gather(directory_task, return_exceptions=True)
         loader.cancel()
