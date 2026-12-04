@@ -1,7 +1,7 @@
-"""Lana-only Nova Poshta registry. No edits to orders or waybills.
+"""Separate Nova Poshta registries for Lana and other dropshippers.
 
-Source of truth: live orders and aliases in Google Sheets, live NP tracking
-and InternetDocument.ScanSheetNumber. Missing or inconsistent data => skip.
+Live Google Sheets ownership, tracking and ScanSheetNumber are required.
+Only Lana has the three-name exclusion policy. No TTN or order edits.
 """
 import asyncio
 from collections import defaultdict
@@ -13,8 +13,6 @@ import time
 import math
 from uuid import UUID
 
-import article_key
-import catalog
 import config
 import novaposhta as np
 import np_store
@@ -62,78 +60,63 @@ def find_lana(drops, rows):
     return next(iter(ids))
 
 
-def group_orders(rows, uid):
+def is_ttn(number):
+    return bool(re.fullmatch(r"\d{14}", number))
+
+
+def target_owners(drops, lana_uid, scope):
+    if scope == "lana":
+        return {lana_uid}
+    if scope != "other":
+        raise RegistryError("Невідома група реєстру.")
+    # Use the registered dropshipper IDs, including inactive accounts with
+    # outstanding orders. Do not guess ownership of anonymous/manual orders.
+    return {ident(r.get("tg_id")) for r in drops
+            if ident(r.get("tg_id")).isdigit() and int(ident(r.get("tg_id"))) > 0
+            and ident(r.get("tg_id")) != lana_uid}
+
+
+def group_orders(rows, uid, owner_ids=None):
+    selected = {uid} if owner_ids is None else set(owner_ids)
     groups = defaultdict(list)
     skipped = {}
     for row in rows:
         number = ident(row.get("ttn"))
-        if re.fullmatch(r"\d{14}", number):
+        if is_ttn(number):
             groups[number].append(row)
-        elif ident(row.get("dropshipper_id")) == uid and number:
+        elif ident(row.get("dropshipper_id")) in selected and number:
             skipped["Замовлення №" + ident(row.get("order_no"))] = "некоректний номер ТТН"
     out = {}
     for number, entries in groups.items():
         ids = {ident(r.get("dropshipper_id")) for r in entries}
-        if uid not in ids:
+        if not (ids & selected):
             continue
-        if ids != {uid} or len({ident(r.get("order_no")) for r in entries}) != 1:
+        # Never move a TTN that is shared with another owner, including Lana.
+        if len(ids) != 1 or not ids <= selected or len({ident(r.get("order_no")) for r in entries}) != 1:
             skipped[number] = "конфлікт власника або номера замовлення"
+            continue
+        # Historical spelling must not send a Lana order into the general registry.
+        if uid not in selected and any(is_lana(r.get("dropshipper")) for r in entries):
+            skipped[number] = "можливе замовлення Lana — перевірте власника"
             continue
         out[number] = entries
     return out, skipped
 
 
-def alias_map(rows, uid):
-    names = {}
-    for r in rows:
-        if ident(r.get("tg_id")) != uid:
-            continue
-        key, value = article_key.canon(r.get("key")), text(r.get("name"))
-        if not key or not value:
-            continue
-        if key in names and normal(names[key]) != normal(value):
-            raise RegistryError("У Lana є суперечливі записи «Назви товарів». Реєстр не створено.")
-        names[key] = value
-    return names
+# Only these factory names are prohibited in Lana's registry. A manual TTN
+# with an article or another description is acceptable.
+FORBIDDEN_NAMES = (
+    ("Грандія", r"(?<!\w)грандія(?!\w)"),
+    ("Українська Преміум", r"(?<!\w)українська[\s\-–—]+преміум(?!\w)"),
+    ("Нордія", r"(?<!\w)нордія(?!\w)"),
+)
 
 
-def expected_tree_names(rows, names, stock_names=None):
-    """Never treat a general-price-list name as an explicit Lana alias."""
-    out = set()
-    stock_names = stock_names or {}
-    for r in rows:
-        art = text(r.get("article"))
-        item = catalog.by_article(art)
-        if not item:
-            raise RegistryError("артикул відсутній у каталозі: " + art)
-        if "ялинки" not in catalog.category_of(item).casefold():
-            continue
-        name = (names.get(article_key.canon(art))
-                or names.get(article_key.canon(item.get("model_ua"))))
-        if not name:
-            own = stock_names.get(article_key.canon(art), "")
-            if normal(catalog.strip_size(own)) != normal(item.get("model_ua")):
-                name = own
-        if not name:
-            raise RegistryError("немає персональної назви для " + art)
-        cleaned = catalog.strip_size(name)
-        if not cleaned:
-            raise RegistryError("порожня персональна назва для " + art)
-        out.add(cleaned)
-    return out
-
-
-def names_match(doc, names):
-    if not names:
-        return True
-    fields = [normal(doc.get(k)) for k in ("Description", "AdditionalInformation")
-              if text(doc.get(k))]
-    if not fields:
-        return False
-    # Both nonempty fields must agree. Whole-word matching avoids e.g.
-    # "Нью Йорк" accidentally matching "Нью Йоркський".
-    return all(re.search(r"(?<!\w)" + re.escape(normal(name)) + r"(?!\w)", field)
-               for field in fields for name in names)
+def forbidden_names(doc):
+    fields = [normal(doc.get(k)).replace("\u200b", "").replace("\ufeff", "")
+              for k in ("Description", "AdditionalInformation")]
+    return [name for name, pattern in FORBIDDEN_NAMES
+            if any(re.search(pattern, field) for field in fields)]
 
 
 def parsed_date(value):
@@ -279,7 +262,7 @@ async def documents_for(groups):
     return found
 
 
-def assess(groups, statuses, documents, names, stock_names, sender):
+def assess(groups, statuses, documents, sender, scope='lana'):
     ready = {}
     skipped = {}
     already = 0
@@ -311,19 +294,19 @@ def assess(groups, statuses, documents, names, stock_names, sender):
                                   ("SenderAddress", "warehouse_ref"))):
             skipped[number] = "відправник або адреса не збігаються з налаштуваннями"
             continue
-        try:
-            expected = expected_tree_names(rows, names, stock_names)
-        except RegistryError as e:
-            skipped[number] = str(e)
-            continue
-        if not names_match(d, expected):
-            skipped[number] = "перевірити опис; має бути: " + ", ".join(sorted(expected))
-            continue
+        if scope == "lana":
+            if not any(k in d for k in ("Description", "AdditionalInformation")):
+                skipped[number] = "НП не повернула поля опису ТТН"
+                continue
+            prohibited = forbidden_names(d)
+            if prohibited:
+                skipped[number] = "заводська назва в ТТН Lana: " + ", ".join(prohibited)
+                continue
         ready[number] = d
     return ready, skipped, already
 
 
-async def collect():
+async def collect(scope='lana'):
     if not sheets_api.enabled():
         raise RegistryError("Потрібен прямий доступ до таблиці замовлень Google Sheets.")
     try:
@@ -338,36 +321,36 @@ async def collect():
         raise RegistryError("Google Sheets, замовлення: " + type(e).__name__) from None
     if err or not isinstance(rows, list):
         raise RegistryError("Не вдалося прочитати всі замовлення.")
-    uid = find_lana(bootstrap.get("dropshippers", []), rows)
-    groups, conflicts = group_orders(rows, uid)
-    names = alias_map(bootstrap.get("aliases", []), uid)
-    stock_names = {}
-    for r in bootstrap.get("stock", []):
-        if ident(r.get("tg_id")) == uid:
-            key, name = article_key.canon(r.get("article")), text(r.get("name"))
-            if key and name:
-                if key in stock_names and normal(stock_names[key]) != normal(name):
-                    raise RegistryError("Суперечливі персональні назви у залишках Lana.")
-                stock_names[key] = name
+    drops = bootstrap.get("dropshippers", [])
+    uid = find_lana(drops, rows)
+    groups, conflicts = group_orders(rows, uid, target_owners(drops, uid, scope))
+    # Valid unique TTNs in the selected scope, including ownership conflicts.
+    # Malformed references are reported separately.
+    total = len(groups) + sum(is_ttn(n) for n in conflicts)
     if not groups:
-        return {}, conflicts, 0, 0
+        return {}, conflicts, 0, total
     tracking = await tracking_statuses(groups)
     pending = {n: rs for n, rs in groups.items()
                if text(tracking.get(n, {}).get("code")) == "1"}
     docs = await documents_for(pending)
-    ready, skipped, already = assess(groups, tracking, docs, names, stock_names, np_store.all_values())
+    ready, skipped, already = assess(groups, tracking, docs, np_store.all_values(), scope=scope)
     skipped.update(conflicts)
-    return ready, skipped, already, len(groups)
+    return ready, skipped, already, total
 
 
-def registry_name(number, created):
+def registry_name(number, created, scope='lana'):
     d = parsed_date(created)
     if not d:
         raise RegistryError("НП не повернула коректну дату створення реєстру.")
-    return f"Реєстр Лана Гордійчук М.С. №{number} від {d:%d.%m.%Y}"
+    if scope not in ("lana", "other"):
+        raise RegistryError("Невідома група реєстру.")
+    prefix = "Реєстр Лана Гордійчук М.С." if scope == "lana" else "Реєстр Гордійчук М.С."
+    return f"{prefix} №{number} від {d.day}.{d.month}.{d.year}"
 
 
-async def create_registry(ready):
+async def create_registry(ready, scope='lana'):
+    if scope not in ("lana", "other"):
+        raise RegistryError("Невідома група реєстру.")
     if not ready or len(ready) > MAX_DOCUMENTS:
         raise RegistryError("Потрібно від 1 до 200 підтверджених ТТН для одного реєстру.")
     # Single non-retried write. NP also rejects a TTN already in another registry.
@@ -398,7 +381,7 @@ async def create_registry(ready):
     name = ""
     rename_ok = False
     try:
-        name = registry_name(number, result.get("Date"))
+        name = registry_name(number, result.get("Date"), scope=scope)
         if confirmed and not unexpected:
             await np._call("ScanSheet", "updateScanSheet", {"Ref": ref, "Description": name})
             listings = await np._call("ScanSheet", "getScanSheetList", {})
@@ -414,13 +397,15 @@ async def create_registry(ready):
             "unexpected": unexpected}
 
 
-async def run(preview=False):
+async def run(preview=False, scope='lana'):
+    if scope not in ('lana', 'other'):
+        raise RegistryError('Невідома група реєстру.')
     if lock.locked():
         raise RegistryError("Перевірка реєстру вже виконується.")
     async with lock:
         check_read_cooldown()
         try:
-            ready, skipped, already, total = await collect()
+            ready, skipped, already, total = await collect(scope=scope)
         except RegistryError as e:
             log.warning("Lana registry read stopped: %s", e)
             raise
@@ -429,17 +414,21 @@ async def run(preview=False):
             frame = traceback.extract_tb(e.__traceback__)[-1]
             log.warning("Lana registry unexpected failure: %s in %s:%d", type(e).__name__, frame.name, frame.lineno)
             raise RegistryError(f"Помилка перевірки: {type(e).__name__} ({frame.name}:{frame.lineno}). Реєстр не створено.") from None
-        lines = [f"Lana: перевірено {total} унікальних ТТН.",
+        label = "Lana" if scope == "lana" else "Дропшипери (крім Lana)"
+        skipped_ttns = sum(is_ttn(n) for n in skipped)
+        lines = [f"{label}: перевірено {total} унікальних ТТН.",
                  f"Уже в реєстрах (серед непереданих): {already}.",
                  f"Готові до реєстру: {len(ready)}.",
-                 f"Пропущено: {len(skipped)}."]
+                 f"Пропущено ТТН: {skipped_ttns}."]
+        if len(skipped) > skipped_ttns:
+            lines.append(f"Окремо: {len(skipped) - skipped_ttns} замовл. із некоректним номером ТТН.")
         if preview:
             lines.append("Попередній перегляд. Реєстр не створено.")
             lines.extend(f"{n} — готова" for n in ready)
         elif len(ready) > MAX_DOCUMENTS:
             lines.append("Понад 200 ТТН; один реєстр не створено. Потрібна ручна перевірка.")
         elif ready:
-            res = await create_registry(ready)
+            res = await create_registry(ready, scope=scope)
             lines += [f"Реєстр №{res['number']}: НП підтвердила {len(res['confirmed'])} із {len(ready)} ТТН.",
                       res["name"] or "Дата реєстру потребує перевірки.",
                       "Назву перевірено в НП." if res["rename_ok"] else "Назву не підтверджено — перевірте та перейменуйте в кабінеті."]

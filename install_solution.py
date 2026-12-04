@@ -11,7 +11,7 @@ EXPECTED = {
     'catalog_parser.py': '8836fb06e819dc2f206a8f5a4e9ad5cd1d0f575b',
     'main.py': '65bc5c0b6c5038fd42bd1799bce575cac687b48e',
     'warehouse_sync.py': '1f69273c12003150b14a49ff6c934ccfe4c0204a',
-    'handlers_admin.py': 'bae02811845234c453a8aba4eedc6e25ac415468',
+    'handlers_admin.py': '547766520c0b47f977e91eb15bf04827a8f06176',
 }
 
 def replace_function(text, name, replacement):
