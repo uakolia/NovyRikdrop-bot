@@ -174,10 +174,6 @@ async def worker(bot):
 
 @router.callback_query(F.data=="wallet:open")
 async def open_wallet(cb,state):
-    current = await state.get_state()
-    if current and not current.startswith("Deposit:"):
-        await cb.answer("Спочатку завершіть поточне замовлення.",show_alert=True)
-        return
     try:
         if not enabled():
             raise wallet_core.WalletError("Баланс тимчасово недоступний")
@@ -185,30 +181,32 @@ async def open_wallet(cb,state):
     except wallet_core.WalletError as e:
         await cb.answer(str(e),show_alert=True)
         return
-    await state.clear()
     await cb.message.answer(f"<b>Ваш баланс: {balance:,} грн</b>".replace(","," "),reply_markup=wallet_menu())
     await cb.answer()
 
 
 @router.callback_query(F.data=="wallet:back")
 async def back(cb,state):
-    if (await state.get_state() or "").startswith("Deposit:"):
-        await state.clear()
-    await cb.message.answer("Головне меню",reply_markup=kb.main_menu(cb.from_user.id))
+    resumed=await state.storage.finish_deposit(state.key)
+    await cb.message.answer("Чернетку замовлення збережено. Натисніть «Нове замовлення», щоб продовжити." if resumed else "Головне меню",reply_markup=kb.main_menu(cb.from_user.id))
     await cb.answer()
 
 
 @router.callback_query(F.data=="wallet:deposit")
 async def deposit(cb,state):
-    cur=await state.get_state()
-    if cur and not cur.startswith("Deposit:"):
-        await cb.answer("Спочатку завершіть поточну дію.",show_alert=True)
-        return
     if not enabled() or not config.ADMIN_CHAT_ID:
         await cb.answer("Поповнення тимчасово недоступне.",show_alert=True)
         return
-    await state.clear()
-    await state.set_state(Deposit.amount)
+    cur=await state.get_state()
+    if cur and not cur.startswith(("Deposit:","Order:","AIOrder:")):
+        await cb.answer("Спочатку завершіть поточну дію.",show_alert=True)
+        return
+    if cur == Deposit.receipt.state:
+        data=await state.get_data()
+        await cb.message.answer(payment.details_text(data["wallet_amount"]).replace("Оплата за ялинку","Аванс за ялинки"),reply_markup=menu([("Скасувати","wallet:back")]))
+        await cb.answer()
+        return
+    await state.storage.begin_deposit(state.key,Deposit.amount.state)
     await cb.message.answer("Введіть суму поповнення у гривнях, цілим числом.",reply_markup=menu([("Скасувати","wallet:back")]))
     await cb.answer()
 
@@ -250,9 +248,9 @@ async def receipt(msg,state):
         log.exception("Wallet receipt failed")
         await msg.answer("Не вдалося зареєструвати квитанцію. Спробуйте ще раз.")
         return
-    await state.clear()
+    resumed=await state.storage.finish_deposit(state.key)
     await msg.answer(f"Поповнення {row['amount']} грн: "+("зараховано автоматично." if auto else "очікує підтвердження менеджера.")+
-        f"\nБаланс: {ledger().balance(msg.from_user.id)} грн",reply_markup=wallet_menu())
+        f"\nБаланс: {ledger().balance(msg.from_user.id)} грн"+("\nЧернетку замовлення збережено. Поверніться до головного меню, щоб продовжити." if resumed else ""),reply_markup=wallet_menu())
     await notify_admin(msg.bot,row)
     await try_mirror()
 

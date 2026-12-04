@@ -37,7 +37,7 @@ class OrderStorage(MemoryStorage):
 
     async def set_state(self, key, state=None):
         value = getattr(state, "state", state)
-        if value and value.startswith(("Order:", "AIOrder:")):
+        if value and value.startswith(("Order:", "AIOrder:", "Deposit:")):
             data = await self.get_data(key)
             with self.db:
                 self.db.execute("INSERT OR REPLACE INTO drafts VALUES(?,?,?)",
@@ -57,6 +57,39 @@ class OrderStorage(MemoryStorage):
 
     async def get_value(self, key, dict_key, default=None):
         return (await self.get_data(key)).get(dict_key, default)
+
+    async def begin_deposit(self, key, deposit_state):
+        """Pause an order and start the wallet flow in one durable transaction."""
+        previous = await self.get_state(key)
+        data = await self.get_data(key)
+        if previous and previous.startswith("Deposit:"):
+            return
+        if previous and not previous.startswith(("Order:", "AIOrder:")):
+            raise ValueError("Finish the current non-order flow first")
+        snapshot = {"wallet_resume_state": previous, "wallet_resume_data": data if previous else {}}
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO drafts VALUES(?,?,?)",
+                            (self._id(key), deposit_state, json.dumps(snapshot,ensure_ascii=False)))
+        self.storage.pop(key,None)
+
+    async def finish_deposit(self,key):
+        """Restore the exact paused state/data atomically, including after restart."""
+        row = self._row(key)
+        if not row or not row[0].startswith("Deposit:"):
+            return False
+        data=json.loads(row[1])
+        previous=data.get("wallet_resume_state")
+        restore=data.get("wallet_resume_data") or {}
+        if previous and not previous.startswith(("Order:","AIOrder:")):
+            raise ValueError("Invalid saved order state")
+        with self.db:
+            if previous:
+                self.db.execute("UPDATE drafts SET state=?,data=? WHERE id=?",
+                                (previous,json.dumps(restore,ensure_ascii=False),self._id(key)))
+            else:
+                self.db.execute("DELETE FROM drafts WHERE id=?",(self._id(key),))
+        self.storage.pop(key,None)
+        return bool(previous)
 
     async def close(self):
         self.db.close()

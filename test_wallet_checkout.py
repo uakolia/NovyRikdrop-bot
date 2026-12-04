@@ -61,3 +61,55 @@ class CheckoutTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(row["cod_amount"]==3000 for row in rows))
         self.assertTrue(all("Баланс ID: test-tx" in row["comment"] for row in rows))
         self.assertTrue(all(row["payment_proof"]=="списано з балансу" for row in rows))
+
+
+class WalletDraftTests(unittest.IsolatedAsyncioTestCase):
+    async def test_view_does_not_clear_order(self):
+        cb=SimpleNamespace(from_user=SimpleNamespace(id=42),answer=AsyncMock(),
+                           message=SimpleNamespace(answer=AsyncMock()))
+        state=SimpleNamespace(get_state=AsyncMock(return_value="Order:phone"),clear=AsyncMock())
+        with patch.object(wallet,"enabled",return_value=True),patch.object(wallet,"ledger",return_value=SimpleNamespace(balance=lambda uid:5000)):
+            await wallet.open_wallet(cb,state)
+        state.clear.assert_not_awaited()
+        cb.message.answer.assert_awaited_once()
+
+    async def test_deposit_preserves_draft_across_restart(self):
+        import tempfile
+        from pathlib import Path
+        from aiogram.fsm.storage.base import StorageKey
+        from order_storage import OrderStorage
+        key=StorageKey(bot_id=1,chat_id=42,user_id=42)
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/"draft.sqlite3"
+            store=OrderStorage(path)
+            await store.set_state(key,"Order:phone")
+            draft={"cart":[{"article":"A","qty":2}],"phone":"test","wallet_tx":"keep"}
+            await store.set_data(key,draft)
+            await store.begin_deposit(key,"Deposit:amount")
+            self.assertEqual(await store.get_state(key),"Deposit:amount")
+            data=await store.get_data(key)
+            data["wallet_amount"]=5000
+            await store.set_data(key,data)
+            await store.set_state(key,"Deposit:receipt")
+            await store.close()
+            store=OrderStorage(path)
+            self.assertEqual(await store.get_state(key),"Deposit:receipt")
+            self.assertEqual((await store.get_data(key))["wallet_amount"],5000)
+            self.assertTrue(await store.finish_deposit(key))
+            self.assertEqual(await store.get_state(key),"Order:phone")
+            self.assertEqual(await store.get_data(key),draft)
+            await store.close()
+
+    async def test_deposit_without_order_restores_empty(self):
+        import tempfile
+        from pathlib import Path
+        from aiogram.fsm.storage.base import StorageKey
+        from order_storage import OrderStorage
+        key=StorageKey(bot_id=1,chat_id=42,user_id=42)
+        with tempfile.TemporaryDirectory() as directory:
+            store=OrderStorage(Path(directory)/"draft.sqlite3")
+            await store.begin_deposit(key,"Deposit:amount")
+            self.assertFalse(await store.finish_deposit(key))
+            self.assertIsNone(await store.get_state(key))
+            self.assertEqual(await store.get_data(key),{})
+            await store.close()
