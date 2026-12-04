@@ -60,3 +60,12 @@ class PaymentControlTests(unittest.TestCase):
             with self.subTest(code=code), patch.object(np_tracking, "fetch_statuses", fetch), patch.dict(sys.modules, np_tracking=np_tracking):
                 allowed = asyncio.run(receipt_delivery.claimed(MagicMock(), ttn, "380501234567"))
                 self.assertEqual(allowed, code in {"9", "10", "11"})
+
+    def test_checkbox_sale_payload_for_existing_queued_rows(self):
+        import json
+        raw = json.dumps(nr.draft(self.rows, self.shipment))
+        body = nr.checkbox_payload(raw)["receipt_body"]
+        self.assertTrue(body["goods"])
+        self.assertTrue(all(item["is_return"] is False for item in body["goods"]))
+        self.assertEqual(body["delivery"], {})
+        self.assertEqual(body["payments"][0]["value"], 1189000)

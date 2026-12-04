@@ -72,6 +72,15 @@ def queue(rows, shipment, *, observed_unclaimed=False):
             db.execute("INSERT OR IGNORE INTO unclaimed_waybills VALUES (?)", (ttn,))
 
 
+def checkbox_payload(raw):
+    payload = json.loads(raw)
+    body = payload["receipt_body"]
+    body["delivery"] = {}
+    for item in body["goods"]:
+        item["is_return"] = False
+    return payload
+
+
 async def process(bot):
     from http_client import session
     import config
@@ -106,12 +115,16 @@ async def process(bot):
             await send_ready(db, headers, delivery[:3])
             return True
         ttn, payload = row
-        provider_payload = json.loads(payload)
-        provider_payload["receipt_body"]["delivery"] = {}
+        provider_payload = checkbox_payload(payload)
         with db:
             if not db.execute("UPDATE drafts SET state='sending' WHERE ttn=? AND state='pending'", (ttn,)).rowcount:
                 return True
         async with session().post(f"{API}/ettn", headers=headers, json=provider_payload) as response:
+            if response.status >= 400:
+                log.warning("Checkbox ETTN %s: HTTP %s", ttn, response.status)
+                if response.status == 422:
+                    with db:
+                        db.execute("UPDATE drafts SET state='validation_failed' WHERE ttn=?", (ttn,))
             response.raise_for_status()
             result = await response.json()
         if str(result.get("ettnNumber")) != ttn or not result.get("id") or result.get("totalSum") != json.loads(payload)["receipt_body"]["payments"][0]["value"]:
@@ -135,12 +148,21 @@ async def run(bot):
                     log.warning("Outstanding NovaPay scan: %s", type(exc).__name__)
             with closing(database()) as db:
                 # An interrupted/ambiguous POST must be reconciled before any repeat.
-                for ttn, in db.execute("SELECT ttn FROM drafts WHERE state IN ('sending','viber_sending','sms_sending','sms_failed')").fetchall():
+                reasons = {
+                    "sending": "Checkbox: створення проєкту чека не підтверджено.",
+                    "validation_failed": "Checkbox відхилив дані проєкту чека (HTTP 422).",
+                    "viber_sending": "Відправлення через Viber не підтверджено.",
+                    "sms_sending": "SMS Club: прийняття SMS не підтверджено.",
+                    "sms_failed": "SMS Club повідомив про невдалу доставку SMS.",
+                }
+                for ttn, state in db.execute(
+                    "SELECT ttn, state FROM drafts WHERE state IN (?, ?, ?, ?, ?)", tuple(reasons)
+                ).fetchall():
                     if config.ADMIN_CHAT_ID:
                         await bot.send_message(config.ADMIN_CHAT_ID,
-                            f"⚠️ ТТН {ttn}: перевірте Checkbox → Доставка та відправлення у SMS Club. Автоповтор призупинено.")
+                            f"⚠️ ТТН {ttn}: {reasons[state]} Автоповтор призупинено.")
                         with db:
-                            db.execute("UPDATE drafts SET state='review' WHERE ttn=?", (ttn,))
+                            db.execute("UPDATE drafts SET state='review' WHERE ttn=? AND state=?", (ttn, state))
             busy = await process(bot)
             await asyncio.sleep(1 if busy else 15)
         except Exception as exc:
