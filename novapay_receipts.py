@@ -81,11 +81,33 @@ def checkbox_payload(raw):
     return payload
 
 
-async def process(bot):
+async def checkbox_request(method, path, headers, **kwargs):
+    from http_client import session
+    async with session().request(method, API + path, headers=headers, **kwargs) as response:
+        response.raise_for_status()
+        return await response.json()
+
+
+async def cashier_login():
+    headers = {"X-License-Key": os.environ["CHECKBOX_LICENSE_KEY"],
+               "X-Client-Name": "NovyRikdrop", "X-Client-Version": "1.0"}
+    result = await checkbox_request("POST", "/cashier/signinPinCode", headers,
+                                    json={"pin_code": os.environ["CHECKBOX_CASHIER_PIN"]})
+    headers["Authorization"] = "Bearer " + result["access_token"]
+    return headers
+
+
+async def process(bot, shifts):
     from http_client import session
     import config
     with closing(database()) as db:
         row = db.execute("SELECT ttn, payload FROM drafts WHERE ttn IN (SELECT ttn FROM newly_issued_waybills) AND state='pending' ORDER BY rowid LIMIT 1").fetchone()
+        demand = row is not None or db.execute("""
+            SELECT 1 FROM drafts JOIN newly_issued_waybills USING(ttn)
+            WHERE state='linked' LIMIT 1""").fetchone() is not None
+        ready = await shifts.check(db, demand, cashier_login, checkbox_request)
+        if not ready:
+            row = None
         delivery = db.execute("""SELECT d.ttn, d.payload, d.provider_id, d.state FROM drafts d
             LEFT JOIN delivery_checks c ON c.ttn=d.ttn WHERE state IN ('sms_submitted','linked')
             AND d.ttn IN (SELECT ttn FROM newly_issued_waybills)
@@ -104,12 +126,7 @@ async def process(bot):
             from receipt_delivery import claimed
             if not await claimed(db, delivery[0], json.loads(delivery[1])["senderPhone"]):
                 return True
-        headers = {"X-License-Key": os.environ["CHECKBOX_LICENSE_KEY"],
-                   "X-Client-Name": "NovyRikdrop", "X-Client-Version": "1.0"}
-        async with session().post(f"{API}/cashier/signinPinCode", headers=headers,
-                                  json={"pin_code": os.environ["CHECKBOX_CASHIER_PIN"]}) as response:
-            response.raise_for_status()
-            headers["Authorization"] = "Bearer " + (await response.json())["access_token"]
+        headers = shifts.headers
         if not row:
             from receipt_delivery import send_ready
             await send_ready(db, headers, delivery[:3])
@@ -136,6 +153,8 @@ async def process(bot):
 
 async def run(bot):
     import config
+    from checkbox_shifts import ShiftManager
+    shifts = ShiftManager()
     while True:
         try:
             with closing(database()) as db:
@@ -155,8 +174,8 @@ async def run(bot):
                             f"⚠️ ТТН {ttn}: {reasons[state]} Автоповтор призупинено.")
                         with db:
                             db.execute("UPDATE drafts SET state='review' WHERE ttn=? AND state=?", (ttn, state))
-            busy = await process(bot)
+            busy = await process(bot, shifts)
             await asyncio.sleep(1 if busy else 15)
         except Exception as exc:
-            log.warning("NovaPay receipt worker: %s", type(exc).__name__)
+            log.warning("NovaPay receipt worker: %s (HTTP %s)", type(exc).__name__, getattr(exc, "status", "—"))
             await asyncio.sleep(60)
