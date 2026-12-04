@@ -501,7 +501,7 @@ EXPECT = {
                  "Артикул", "Товар", "Розмір", "К-сть", "Дроп-ціна", "Оплата",
                  "ПІБ отримувача", "Телефон", "Місто", "Відділення / адреса",
                  "ТТН", "Статус", "Коментар", "Ціна продажу", "Передплата",
-                 "При отриманні", "Доставка", "На рахунок", "Чек",
+                 "При отриманні", "Доставка", "На рахунок", "Скрін оплати",
                  "Статус Nova Poshta", "Оновлено"],
     DROPS_TAB: ["Telegram ID", "Ім'я", "Username", "Статус", "Дата",
                 "Хто схвалив", "Тариф"],
@@ -544,6 +544,8 @@ async def check():
         heads.append([str(h).strip() for h in row])
     for i, (tab, want) in enumerate(EXPECT.items()):
         head = heads[i]
+        if tab == ORDERS_TAB and head[23:24] == ["Чек"]:
+            head[23] = "Скрін оплати"  # старий підпис тієї самої колонки
         bad = [(n + 1, want[n], head[n] if n < len(head) else "—")
                for n in range(len(want))
                if (head[n] if n < len(head) else "") != want[n]]

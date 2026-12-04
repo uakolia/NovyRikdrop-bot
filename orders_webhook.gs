@@ -28,7 +28,7 @@ var ORDER_HEADERS = ["№", "Дата", "Джерело", "ID дропшипер
   "Артикул", "Товар", "Розмір", "К-сть", "Дроп-ціна", "Оплата",
   "ПІБ отримувача", "Телефон", "Місто", "Відділення / адреса", "ТТН", "Статус",
   "Коментар", "Ціна продажу", "Передплата", "При отриманні", "Доставка",
-  "На рахунок", "Чек",
+  "На рахунок", "Скрін оплати",
   // нові колонки додаються ЛИШЕ в кінець, інакше поїдуть наявні дані
   "Статус Nova Poshta", "Оновлено"];
 
@@ -132,7 +132,8 @@ function ensureHeaders_(sh, headers) {
   if (sh.getLastRow() === 0) return;                 // порожній аркуш — шапку вже поставив sheet_
   var row = sh.getRange(1, 1, 1, headers.length).getValues()[0];
   for (var i = 0; i < headers.length; i++) {
-    if (String(row[i] || "").trim() === "") {
+    var oldProof = headers === ORDER_HEADERS && headers[i] === "Скрін оплати" && row[i] === "Чек";
+    if (oldProof || String(row[i] || "").trim() === "") {
       sh.getRange(1, i + 1).setValue(headers[i]).setFontWeight("bold");
     }
   }

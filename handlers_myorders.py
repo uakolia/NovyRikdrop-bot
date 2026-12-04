@@ -79,7 +79,7 @@ def _fmt_group(rows: list[dict], user_id: int | None = None) -> str:
         pay += f" · при отриманні {head_row['cod_amount']} грн"
     lines.append(pay)
     if head_row.get("due_amount"):
-        mark = "✅" if head_row.get("payment_proof") == "надіслано" else "⏳"
+        mark = "📸 скрін додано" if head_row.get("payment_proof") in ("надіслано", "скрін додано") else "⏳ очікуємо скрін"
         lines.append(f"🏦 На рахунок: {head_row['due_amount']} грн {mark}")
     if head_row.get("np_status") and head_row.get("updated_at"):
         lines.append(f"🕒 Дані оновлено: {escape(str(head_row['updated_at']))}")
@@ -101,7 +101,7 @@ def _fmt(o: dict, user_id: int | None = None) -> str:
         pay += f" · при отриманні {o['cod_amount']} грн"
     lines.append(pay)
     if o.get("due_amount"):
-        mark = "✅" if o.get("payment_proof") == "надіслано" else "⏳"
+        mark = "📸 скрін додано" if o.get("payment_proof") in ("надіслано", "скрін додано") else "⏳ очікуємо скрін"
         lines.append(f"🏦 На рахунок: {o['due_amount']} грн {mark}")
     ttn = delivery_view.ttn_text(o.get("ttn"))
     if ttn:
