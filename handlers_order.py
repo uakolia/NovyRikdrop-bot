@@ -1026,8 +1026,8 @@ async def _finalize_inner(target, state: FSMContext, *, proof_file_id,
                    else data["warehouse"]["name"]),
         delivery=("адресна доставка" if to_door else "відділення"),
         due_amount=data.get("due_amount") or "",
-        payment_proof=("надіслано" if proof_file_id else
-                       ("очікується" if data.get("due_amount") else "не потрібен")),
+        payment_proof=("скрін додано" if proof_file_id else
+                       ("очікуємо скрін" if data.get("due_amount") else "скрін не запитували")),
     )
 
     items = []
@@ -1171,6 +1171,15 @@ async def _create_ttn(rows, data, user, to_door: bool):
     # з дійсністю, а клієнт чує її як обіцянку магазину
     if seats > 1:
         note += f"\n📦 Місць у відправленні: {seats}"
+    try:
+        import novapay_receipts
+        novapay_receipts.queue(rows, res)
+    except Exception as exc:
+        log.error("Checkbox queue failed for TTN %s: %s", res["ttn"], type(exc).__name__)
+        warning = "⚠️ Checkbox: перевірте проєкт чека вручну для ТТН " + str(res["ttn"])
+        for row in rows:
+            row["comment"] = order_pricing.keep_comment(row.get("comment"), warning)
+        note += "\n" + warning
     return True, note
 
 
@@ -1217,7 +1226,7 @@ async def _record_order(out, user, rows, address_line: str, proof_file_id,
                 f"Переказ на {head['due_amount']} грн і скрін чека — "
                 "менеджеру в цей чат. ТТН створимо після оплати.")
     elif proof_file_id:
-        tail = "\n\n📸 Чек передано менеджеру. Дякуємо! 🎄"
+        tail = "\n\n📸 Скрін оплати отримано. Дякуємо! 🎄"
     else:
         tail = "\n\nДякуємо! 🎄"
 
