@@ -120,6 +120,12 @@ class WriteTests(unittest.IsolatedAsyncioTestCase):
 
 
 class LiveReadTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.addCleanup(setattr, lr, '_next_read_at', 0.0)
+        self.addCleanup(setattr, lr, '_cooldown_until', 0.0)
+        lr._next_read_at = 0.0
+        lr._cooldown_until = 0.0
+
     async def test_tracking_without_customer_phones(self):
         with patch("novaposhta._call", new_callable=AsyncMock, return_value=[
                 {"Number": A, "StatusCode": 1}]) as call:
@@ -128,15 +134,37 @@ class LiveReadTests(unittest.IsolatedAsyncioTestCase):
             call.assert_awaited_once_with("TrackingDocument", "getStatusDocuments",
                                           {"Documents": [{"DocumentNumber": A}]})
 
-    async def test_exact_lookup_filters_unrelated_documents(self):
+    async def test_bulk_lookup_filters_unrelated_documents(self):
+        C = "20400000000003"
+        rows = {A: [dict(row(), created_at=lr.config.now().date().isoformat())],
+                B: [dict(row(B), created_at=lr.config.now().date().isoformat())]}
         with patch("novaposhta._call", new_callable=AsyncMock, return_value=[
-                doc(IntDocNumber=A), doc(IntDocNumber=B)]) as call:
-            out = await lr.documents_for({A: [row()]})
-            self.assertEqual(set(out), {A})
+                doc(IntDocNumber=A), doc(IntDocNumber=B), doc(IntDocNumber=C)]) as call:
+            out = await lr.documents_for(rows)
+            self.assertEqual(set(out), {A, B})
             self.assertEqual(call.await_count, 1)
             props = call.await_args.args[2]
-            self.assertEqual(props["IntDocNumber"], A)
-            self.assertEqual(props["GetFullList"], "0")
+            self.assertNotIn("IntDocNumber", props)
+            self.assertEqual(props["GetFullList"], "1")
+
+    async def test_misspelled_rate_limit_retries_once(self):
+        with patch("novaposhta._call", new_callable=AsyncMock,
+                   side_effect=[lr.np.NPError("To many requests"), []]) as call, \
+             patch("lana_registry.asyncio.sleep", new_callable=AsyncMock) as sleep:
+            self.assertEqual(await lr.np_read("InternetDocument", "getDocumentList", {}), [])
+            self.assertEqual(call.await_count, 2)
+            sleep.assert_any_await(lr.RATE_RETRY_DELAY)
+
+    async def test_repeated_rate_limit_stops_bulk_scan_and_blocks_next_run(self):
+        with patch("novaposhta._call", new_callable=AsyncMock,
+                   side_effect=lr.np.NPError("To many requests")) as call, \
+             patch("lana_registry.asyncio.sleep", new_callable=AsyncMock):
+            with self.assertRaisesRegex(lr.RegistryError, "120 с"):
+                await lr.documents_for({A: [row()], B: [row(B)]})
+            self.assertEqual(call.await_count, 2)
+            with self.assertRaisesRegex(lr.RegistryError, "обмежила запити"):
+                await lr.run(preview=True)
+            self.assertEqual(call.await_count, 2)
 
     async def test_transient_read_retries(self):
         with patch("novaposhta._call", new_callable=AsyncMock,

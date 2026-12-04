@@ -9,6 +9,8 @@ from datetime import date, datetime, timedelta
 import logging
 import re
 import unicodedata
+import time
+import math
 from uuid import UUID
 
 import article_key
@@ -21,6 +23,11 @@ import sheets_api
 log = logging.getLogger(__name__)
 lock = asyncio.Lock()
 MAX_DOCUMENTS = 200
+READ_INTERVAL = 3.0
+RATE_RETRY_DELAY = 30.0
+RATE_COOLDOWN = 120.0
+_next_read_at = 0.0
+_cooldown_until = 0.0
 
 
 class RegistryError(Exception):
@@ -165,8 +172,29 @@ def diagnostic(exc):
     return " ".join(s.split())[:350] or "невідома помилка НП"
 
 
+def is_rate_limit(message):
+    s = message.casefold()
+    return bool(re.search(r"\btoo?\s+many\s+requests\b", s)
+                or re.search(r"\b429\b", s)
+                or "rate limit" in s or "перевищено ліміт" in s)
+
+
+def check_read_cooldown():
+    remaining = math.ceil(_cooldown_until - time.monotonic())
+    if remaining > 0:
+        raise RegistryError(
+            f"НП обмежила запити. Повторіть /registry_lana preview не раніше ніж через {remaining} с. "
+            "Реєстр не створено.")
+
+
 async def np_read(model, method, props):
+    global _next_read_at, _cooldown_until
+    check_read_cooldown()
     for attempt in range(3):
+        delay = _next_read_at - time.monotonic()
+        if delay > 0:
+            await asyncio.sleep(delay)
+        _next_read_at = time.monotonic() + READ_INTERVAL
         try:
             data = await np._call(model, method, props)
             if not isinstance(data, list) or any(not isinstance(d, dict) for d in data):
@@ -174,11 +202,21 @@ async def np_read(model, method, props):
             return data
         except np.NPError as e:
             message = diagnostic(e)
+            if is_rate_limit(message):
+                # NP sometimes misspells the error as "To many requests".
+                # Retry the same read once after a substantial pause; never
+                # fan out into other requests on rate-limit rejection.
+                if attempt == 0:
+                    await asyncio.sleep(RATE_RETRY_DELAY)
+                    continue
+                _cooldown_until = time.monotonic() + RATE_COOLDOWN
+                raise RegistryError(
+                    f"НП {model}.{method}: ліміт запитів ({message}). "
+                    "Перевірку зупинено на 120 с; реєстр не створено.") from None
             transient = any(x in message.casefold() for x in
-                            ("too many requests", "тимчасово", "не вдалося отримати відповідь",
-                             "timeout", "rate limit", "429", "503"))
+                            ("тимчасово", "не вдалося отримати відповідь", "timeout", "503"))
             if transient and attempt < 2:
-                await asyncio.sleep(2 ** (attempt + 1))
+                await asyncio.sleep(5 * (attempt + 1))
                 continue
             raise RegistryError(f"НП {model}.{method}: {message}") from None
         except RegistryError:
@@ -192,8 +230,8 @@ async def tracking_statuses(groups):
     # malformed numbers from historic rows or exposing customer data.
     out = {}
     numbers = list(groups)
-    for start in range(0, len(numbers), 50):
-        chunk = numbers[start:start + 50]
+    for start in range(0, len(numbers), 100):
+        chunk = numbers[start:start + 100]
         data = await np_read("TrackingDocument", "getStatusDocuments", {
             "Documents": [{"DocumentNumber": n} for n in chunk],
         })
@@ -205,67 +243,38 @@ async def tracking_statuses(groups):
 
 
 async def documents_for(groups):
-    """Read exact waybills first, use bounded date pagination as fallback.
+    """One bulk read per bounded date window, not one read per waybill.
 
-    Never infer that a missing waybill is unregistered. All lookups are
-    read-only; the original membership and sender checks stay mandatory.
+    NP supports GetFullList=1 for a date range. We keep filtering by exact
+    TTN in memory; no stale membership cache is used for creation.
     """
     if not groups:
         return {}
     today = config.now().date()
+    dates = [parsed_date(r.get("created_at")) for rs in groups.values() for r in rs]
+    known = [d for d in dates if d is not None and d <= today]
+    earliest = max(min(known or [today - timedelta(days=365)]) - timedelta(days=1),
+                   today - timedelta(days=366))
+    if any(d is None or d > today for d in dates):
+        earliest = today - timedelta(days=366)
     found = {}
-
-    def absorb(data, wanted):
+    end = today
+    # Newest first; most handover-ready waybills should be in the
+    # first response. Each period is at most 14 days, not per-TTN.
+    while end >= earliest and len(found) < len(groups):
+        start = max(earliest, end - timedelta(days=13))
+        data = await np_read("InternetDocument", "getDocumentList", {
+            "DateTimeFrom": start.strftime("%d.%m.%Y"),
+            "DateTimeTo": end.strftime("%d.%m.%Y"),
+            "GetFullList": "1",
+        })
         for d in data:
             n = ident(d.get("IntDocNumber"))
-            if n not in wanted:
+            if n not in groups:
                 continue
             if n in found and found[n] != d:
                 raise RegistryError("НП повернула суперечливі дані для ТТН " + n)
             found[n] = d
-
-    # A small number of pending shipments can be looked up without fetching
-    # unrelated customer records. A provider may ignore the optional filter;
-    # validate the returned IntDocNumber in every case.
-    if len(groups) <= 15:
-        for n, rows in groups.items():
-            known = [d for d in (parsed_date(r.get("created_at")) for r in rows)
-                     if d is not None and d <= today]
-            start = max(min(known or [today]) - timedelta(days=1), today - timedelta(days=366))
-            try:
-                data = await np_read("InternetDocument", "getDocumentList", {
-                    "IntDocNumber": n, "DateTimeFrom": start.strftime("%d.%m.%Y"),
-                    "DateTimeTo": today.strftime("%d.%m.%Y"),
-                    "Page": "1", "GetFullList": "0",
-                })
-                absorb(data, {n})
-            except RegistryError as e:
-                log.warning("Lana exact lookup failed: %s", e)
-                break
-        if len(found) == len(groups):
-            return found
-
-    dates = [parsed_date(r.get("created_at")) for n, rs in groups.items()
-             if n not in found for r in rs]
-    known = [d for d in dates if d is not None and d <= today]
-    earliest = max(min(known or [today - timedelta(days=365)]) - timedelta(days=1),
-                   today - timedelta(days=366))
-    if any(d is None for d in dates):
-        earliest = today - timedelta(days=366)
-    end = today
-    while end >= earliest and len(found) < len(groups):
-        start = max(earliest, end - timedelta(days=6))
-        for page in range(1, 51):
-            data = await np_read("InternetDocument", "getDocumentList", {
-                "DateTimeFrom": start.strftime("%d.%m.%Y"),
-                "DateTimeTo": end.strftime("%d.%m.%Y"),
-                "Page": str(page), "GetFullList": "0",
-            })
-            absorb(data, set(groups) - set(found))
-            if len(data) < 100 or len(found) == len(groups):
-                break
-        else:
-            raise RegistryError("НП повертає забагато сторінок накладних; перевірку зупинено.")
         end = start - timedelta(days=1)
     return found
 
@@ -409,6 +418,7 @@ async def run(preview=False):
     if lock.locked():
         raise RegistryError("Перевірка реєстру вже виконується.")
     async with lock:
+        check_read_cooldown()
         try:
             ready, skipped, already, total = await collect()
         except RegistryError as e:
