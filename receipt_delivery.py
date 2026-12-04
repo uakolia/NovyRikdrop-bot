@@ -77,21 +77,41 @@ async def send_ready(db, headers, row):
         return
     if receipt.get("total_sum") != expected or receipt.get("id") != receipt_id:
         raise ValueError("Невідповідність фіскального чека")
-    token = os.environ["SMSCLUB_VIBER_TOKEN"]
+    token = os.environ["SMSCLUB_SMS_TOKEN"]
     phone = payload["receipt_body"]["delivery"]["phone"]
     if not re.fullmatch(r"380[0-9]{9}", phone):
         raise ValueError("Перевірте номер покупця")
     fiscal_url = "https://check.checkbox.ua/" + quote(str(receipt["fiscal_code"]), safe="")
-    message = {"sender":os.environ["SMSCLUB_VIBER_SENDER"], "phones":[phone],
-               "message":"Дякуємо за покупку! Ваш фіскальний чек за ялинку доступний за посиланням.",
-               "button_txt":"Відкрити чек", "button_url":fiscal_url}
+    message = {"src_addr": os.environ["SMSCLUB_SMS_SENDER"], "phone": [phone],
+               "message": f"Ваш фіскальний чек: {fiscal_url}"}
     with db:
-        if not db.execute("UPDATE drafts SET state='viber_sending' WHERE ttn=? AND state='linked'", (ttn,)).rowcount:
+        if not db.execute("UPDATE drafts SET state='sms_sending' WHERE ttn=? AND state='linked'", (ttn,)).rowcount:
             return
-    async with session().post("https://im.smsclub.mobi/vibers/send",headers={"Authorization":f"Bearer {token}"},json=message) as response:
-        response.raise_for_status()
-        answer = await response.json()
-    if not answer or not isinstance(answer, dict) or answer.get("errors") or answer.get("error"):
-        raise ValueError("Перевірте відповідь SMS Club")
+    answer = await sms_request("send", message, token)
+    info = answer.get("success_request", {}).get("info", {})
+    ids = [str(key) for key, number in info.items() if str(number) == phone] if isinstance(info, dict) else []
+    if len(ids) != 1 or not ids[0].isdigit():
+        raise ValueError("SMS Club не підтвердив прийняття SMS")
     with db:
-        db.execute("UPDATE drafts SET state='viber_submitted' WHERE ttn=?", (ttn,))
+        db.execute("INSERT INTO sms_messages VALUES (?, ?)", (ttn, ids[0]))
+        db.execute("UPDATE drafts SET state='sms_submitted' WHERE ttn=?", (ttn,))
+
+
+async def sms_request(action, data, token):
+    from http_client import session
+    async with session().post(f"https://im.smsclub.mobi/sms/{action}",
+                              headers={"Authorization": f"Bearer {token}"}, json=data) as response:
+        response.raise_for_status()
+        return await response.json()
+
+
+async def check_sms(db, ttn):
+    message_id = db.execute("SELECT message_id FROM sms_messages WHERE ttn=?", (ttn,)).fetchone()[0]
+    answer = await sms_request("status", {"id_sms": [message_id]}, os.environ["SMSCLUB_SMS_TOKEN"])
+    status = answer.get("success_request", {}).get("info", {}).get(message_id)
+    if status == "DELIVRD":
+        with db:
+            db.execute("UPDATE drafts SET state='sms_delivered' WHERE ttn=?", (ttn,))
+    elif status in {"UNDELIV", "EXPIRED", "REJECTD"}:
+        with db:
+            db.execute("UPDATE drafts SET state='sms_failed' WHERE ttn=?", (ttn,))

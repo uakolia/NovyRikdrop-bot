@@ -49,6 +49,7 @@ def database():
     db.execute("""CREATE TABLE IF NOT EXISTS drafts (
         ttn TEXT PRIMARY KEY, order_no TEXT UNIQUE, payload TEXT, state TEXT, provider_id TEXT)""")
     db.execute("CREATE TABLE IF NOT EXISTS delivery_checks (ttn TEXT PRIMARY KEY, checked INTEGER)")
+    db.execute("CREATE TABLE IF NOT EXISTS sms_messages (ttn TEXT PRIMARY KEY, message_id TEXT NOT NULL)")
     return db
 
 
@@ -72,12 +73,19 @@ async def process(bot):
     import config
     with closing(database()) as db:
         row = db.execute("SELECT ttn, payload FROM drafts WHERE state='pending' ORDER BY rowid LIMIT 1").fetchone()
-        delivery = db.execute("""SELECT d.ttn, d.payload, d.provider_id FROM drafts d
-            LEFT JOIN delivery_checks c ON c.ttn=d.ttn WHERE state='linked'
+        delivery = db.execute("""SELECT d.ttn, d.payload, d.provider_id, d.state FROM drafts d
+            LEFT JOIN delivery_checks c ON c.ttn=d.ttn WHERE state IN ('linked','sms_submitted')
             AND coalesce(c.checked,0) < ? ORDER BY coalesce(c.checked,0) LIMIT 1""",
             (int(time.time())-300,)).fetchone()
         if not row and not delivery:
             return False
+        if not row:
+            with db:
+                db.execute("INSERT OR REPLACE INTO delivery_checks VALUES (?,?)", (delivery[0],int(time.time())))
+            if delivery[3] == "sms_submitted":
+                from receipt_delivery import check_sms
+                await check_sms(db, delivery[0])
+                return True
         headers = {"X-License-Key": os.environ["CHECKBOX_LICENSE_KEY"],
                    "X-Client-Name": "NovyRikdrop", "X-Client-Version": "1.0"}
         async with session().post(f"{API}/cashier/signinPinCode", headers=headers,
@@ -86,9 +94,7 @@ async def process(bot):
             headers["Authorization"] = "Bearer " + (await response.json())["access_token"]
         if not row:
             from receipt_delivery import send_ready
-            with db:
-                db.execute("INSERT OR REPLACE INTO delivery_checks VALUES (?,?)", (delivery[0],int(time.time())))
-            await send_ready(db, headers, delivery)
+            await send_ready(db, headers, delivery[:3])
             return True
         ttn, payload = row
         provider_payload = json.loads(payload)
@@ -120,7 +126,7 @@ async def run(bot):
                     log.warning("Outstanding NovaPay scan: %s", type(exc).__name__)
             with closing(database()) as db:
                 # An interrupted/ambiguous POST must be reconciled before any repeat.
-                for ttn, in db.execute("SELECT ttn FROM drafts WHERE state IN ('sending','viber_sending')").fetchall():
+                for ttn, in db.execute("SELECT ttn FROM drafts WHERE state IN ('sending','viber_sending','sms_sending','sms_failed')").fetchall():
                     if config.ADMIN_CHAT_ID:
                         await bot.send_message(config.ADMIN_CHAT_ID,
                             f"⚠️ ТТН {ttn}: перевірте Checkbox → Доставка та відправлення у SMS Club. Автоповтор призупинено.")
