@@ -15,6 +15,9 @@ import perf
 import stock
 import shipment_boxes
 import order_pricing
+import uuid
+import handlers_wallet as wallet
+import wallet_checkout
 
 log = logging.getLogger(__name__)
 router = Router()
@@ -29,6 +32,7 @@ class Order(StatesGroup):
     payment = State()
     sale_price = State()
     prepaid = State()
+    wallet_cod = State()
     lname = State()
     fname = State()
     mname = State()
@@ -48,7 +52,7 @@ class Order(StatesGroup):
 # з якого кроку куди веде «⬅️ Назад»
 PREV = {
     "model": "category", "variant": "model", "qty": "variant",
-    "payment": "cart", "sale_price": "payment", "prepaid": "sale_price",
+    "payment": "cart", "sale_price": "payment", "prepaid": "sale_price", "wallet_cod": "sale_price",
     "lname": "prepaid", "fname": "lname", "mname": "fname",
     "phone": "mname", "city": "phone", "city_pick": "city",
     "delivery": "city_pick", "warehouse": "delivery", "street": "delivery",
@@ -250,7 +254,7 @@ async def show_payment(target, state: FSMContext):
                 "📦 <b>Післяплата</b> — клієнт платить всю суму при отриманні\n"
                 "🔸 <b>Часткова передплата</b> — частину сплачено, решта при отриманні\n"
                 "✅ <b>Передплата</b> — товар уже повністю оплачено",
-                reply_markup=kb.payment_kb())
+                reply_markup=kb.payment_kb(wallet.enabled() and not stock.writes_enabled()))
 
 
 async def show_sale_price(target, state: FSMContext):
@@ -384,6 +388,10 @@ async def show_flat(target, state: FSMContext):
 
 def _payment_lines(data) -> str:
     p = data["payment"]
+    if p == wallet_checkout.PAYMENT:
+        return (f"💳 Оплата: <b>з балансу</b>\n"
+                f"   Буде списано: <b>{data['wallet_debit']} грн</b>\n"
+                f"   Контроль оплати НП: <b>{data['cod_amount']} грн</b>")
     if p == "передплата":
         return "💳 Оплата: <b>передплата</b> (оплачено повністю)"
     if p == "часткова":
@@ -461,6 +469,12 @@ async def show_confirm(target, state: FSMContext):
                          for i, c in enumerate(cart)]))
         return
 
+    wallet_markup = None
+    if data.get("payment") == wallet_checkout.PAYMENT:
+        result = await wallet_checkout.confirmation(target,state,data,cart)
+        if result is None:
+            return
+        data,wallet_markup = result
     total = f"{cart_total(uid, cart):,}".replace(",", " ")
     lines = ["📋 <b>Перевірте замовлення</b>\n"]
     lines += await cart_lines(uid, cart)
@@ -476,8 +490,8 @@ async def show_confirm(target, state: FSMContext):
                 f"{_address_line(data)}"
                 f"{tail}\n\n"
                 "Все вірно?",
-                reply_markup=(kb.ai_confirm_kb(config.AI_ORDER_DRY_RUN) if data.get("ai_draft")
-                              else kb.confirm_kb()))
+                reply_markup=(wallet_markup or (kb.ai_confirm_kb(config.AI_ORDER_DRY_RUN) if data.get("ai_draft")
+                              else kb.confirm_kb())))
 
 
 async def show_payment_proof(target, state: FSMContext):
@@ -500,7 +514,7 @@ async def show_payment_proof(target, state: FSMContext):
 SHOW = {
     "category": show_category, "model": show_model, "variant": show_variant,
     "qty": show_qty, "cart": show_cart, "payment": show_payment, "sale_price": show_sale_price,
-    "prepaid": show_prepaid, "lname": show_lname, "fname": show_fname,
+    "prepaid": show_prepaid, "wallet_cod": wallet_checkout.show_cod, "lname": show_lname, "fname": show_fname,
     "mname": show_mname, "phone": show_phone, "city": show_city,
     "city_pick": show_city_pick, "delivery": show_delivery,
     "warehouse": show_warehouse, "street": show_street,
@@ -521,7 +535,7 @@ async def go_back(cb: CallbackQuery, state: FSMContext):
     data = await state.get_data()
     # пропускаємо кроки, яких не було в цьому сценарії
     if prev == "prepaid" and data.get("payment") != "часткова":
-        prev = "sale_price"
+        prev = "wallet_cod" if data.get("payment") == wallet_checkout.PAYMENT else "sale_price"
     if prev == "mname" and not data.get("lname"):
         prev = "payment"
     await SHOW[prev](cb, state)
@@ -637,12 +651,17 @@ def _valid_name(text: str) -> str | None:
 @router.callback_query(F.data.startswith("pay:"), Order.payment)
 async def pick_payment(cb: CallbackQuery, state: FSMContext):
     payment = cb.data.split(":", 1)[1]
+    if payment not in ("післяплата","часткова","передплата",wallet_checkout.PAYMENT):
+        return await cb.answer("Некоректний спосіб оплати",show_alert=True)
+    if payment == wallet_checkout.PAYMENT and (not wallet.enabled() or stock.writes_enabled()):
+        return await cb.answer("Баланс тимчасово недоступний",show_alert=True)
     data = await state.get_data()
     cart = [dict(c) for c in cart_of(data)]
     for c in cart:
         c.pop("unit_sale_price", None)
     await state.update_data(cart=cart, sale_price_idx=0, sale_price=0, prepaid=0, cod_amount=0)
-    await state.update_data(payment=payment)
+    await state.update_data(payment=payment, wallet_tx=uuid.uuid4().hex if payment == wallet_checkout.PAYMENT else None,
+                            wallet_debit=0,wallet_total=0,wallet_token=None,due_amount=0)
     # ціну продажу питаємо в будь-якому разі: вона йде в накладну як оцінена
     # вартість (страхова сума), а не лише для розрахунку післяплати
     await show_sale_price(cb, state)
@@ -652,6 +671,16 @@ async def pick_payment(cb: CallbackQuery, state: FSMContext):
 @router.message(Order.sale_price, F.text)
 async def input_sale_price(msg: Message, state: FSMContext):
     await order_pricing.input_price(msg, state)
+
+
+@router.message(Order.wallet_cod, F.text)
+async def input_wallet_cod(msg: Message,state: FSMContext):
+    await wallet_checkout.input_cod(msg,state)
+
+
+@router.callback_query(F.data.startswith("wconfirm:"), Order.confirm)
+async def confirm_wallet(cb: CallbackQuery,state: FSMContext):
+    await wallet_checkout.confirm(cb,state)
 
 
 @router.message(Order.prepaid, F.text)
@@ -944,6 +973,9 @@ async def confirm_order(cb: CallbackQuery, state: FSMContext):
             "Замовлення НЕ створювали, ТТН НЕ створювали, залишки НЕ змінювали.",
             reply_markup=kb.main_menu(cb.from_user.id),
         )
+        return
+    if data.get("payment") == wallet_checkout.PAYMENT:
+        await cb.answer("Скористайтеся актуальною кнопкою підтвердження балансу.",show_alert=True)
         return
     cart = cart_of(data)
     short = await cart_shortage(cb.from_user.id, cart)

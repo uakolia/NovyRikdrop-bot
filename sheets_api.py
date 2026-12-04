@@ -236,16 +236,17 @@ def _human(e) -> str:
     return (short or type(e).__name__)[:160]
 
 
-async def _run(fn, label: str):
+async def _run(fn, label: str, *, retry: bool = True):
     """Виконати синхронний виклик Google у потоці, з повторами на 429/5xx."""
     last = None
     for attempt in range(1, ATTEMPTS + 1):
         try:
             async with perf.timed(f"Sheets {label}"):
-                return await asyncio.to_thread(fn)
+                async with _named_lock("google_api_http"):
+                    return await asyncio.to_thread(fn)
         except Exception as e:  # noqa: BLE001
             last = e
-            if _status(e) in RETRY_CODES and attempt < ATTEMPTS:
+            if retry and _status(e) in RETRY_CODES and attempt < ATTEMPTS:
                 log.warning("Sheets %s: %s — спроба %d з %d",
                             label, _human(e), attempt + 1, ATTEMPTS)
                 await asyncio.sleep(RETRY_PAUSE * attempt)

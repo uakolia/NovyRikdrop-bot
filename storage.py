@@ -7,6 +7,7 @@ import asyncio
 import json
 import os
 import threading
+import sqlite3
 
 import config
 
@@ -224,6 +225,25 @@ async def init_order_seq():
     apply_max_order_no(max_no)
 
 
+def _persistent_seq(minimum=0, allocate=False):
+    root = os.getenv("RAILWAY_VOLUME_MOUNT_PATH")
+    if not root:
+        return None
+    os.makedirs(root, exist_ok=True)
+    db = sqlite3.connect(os.path.join(root, "order-seq.sqlite3"), timeout=15)
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("CREATE TABLE IF NOT EXISTS sequence(id INTEGER PRIMARY KEY, value INTEGER NOT NULL)")
+        db.execute("INSERT OR IGNORE INTO sequence VALUES(1,0)")
+        current = db.execute("SELECT value FROM sequence WHERE id=1").fetchone()[0]
+        value = max(current, int(minimum or 0)) + int(allocate)
+        db.execute("UPDATE sequence SET value=? WHERE id=1", (value,))
+        db.commit()
+        return value
+    finally:
+        db.close()
+
+
 def apply_max_order_no(max_no: int):
     """Зсунути лічильник до номера з таблиці й відкрити оформлення."""
     try:
@@ -233,6 +253,7 @@ def apply_max_order_no(max_no: int):
     if max_no:
         with _lock:
             d = _load()
+            max_no = _persistent_seq(max(max_no,d["order_seq"])) or max_no
             if max_no > d["order_seq"]:
                 d["order_seq"] = max_no
                 _save(d)
@@ -242,6 +263,7 @@ def apply_max_order_no(max_no: int):
 def next_order_no() -> int:
     with _lock:
         d = _load()
-        d["order_seq"] += 1
+        n = _persistent_seq(d["order_seq"], allocate=True)
+        d["order_seq"] = n if n is not None else d["order_seq"]+1
         _save(d)
         return d["order_seq"]

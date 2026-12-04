@@ -1,0 +1,63 @@
+"""Wallet integration tests with mocked APIs, never creates a real TTN."""
+import os
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import handlers_order as flow
+import handlers_wallet as wallet
+import keyboards
+import wallet_checkout as checkout
+
+
+class CheckoutTests(unittest.IsolatedAsyncioTestCase):
+    async def test_lana_only_verified_id(self):
+        with patch.dict(os.environ,{"WALLET_LANA_ID":"12345"}):
+            self.assertTrue(await wallet.lana_auto(12345))
+            self.assertFalse(await wallet.lana_auto(12346))
+        with patch.dict(os.environ,{"WALLET_LANA_ID":""}):
+            self.assertFalse(await wallet.lana_auto(12345))
+
+    async def test_stale_button_no_checkout(self):
+        cb=SimpleNamespace(data="wconfirm:old",answer=AsyncMock())
+        state=SimpleNamespace(get_data=AsyncMock(return_value={"payment":"з балансу","wallet_token":"new"}))
+        with patch.object(checkout,"_confirm_locked",new_callable=AsyncMock) as submit:
+            await checkout.confirm(cb,state)
+            submit.assert_not_awaited()
+            cb.answer.assert_awaited_once()
+
+    async def test_ai_draft_cannot_debit(self):
+        cb=SimpleNamespace(data="wconfirm:token",answer=AsyncMock())
+        state=SimpleNamespace(get_data=AsyncMock(return_value={"payment":"з балансу","wallet_token":"token","ai_draft":True}))
+        with patch.object(checkout,"_confirm_locked",new_callable=AsyncMock) as submit:
+            await checkout.confirm(cb,state)
+            submit.assert_not_awaited()
+
+    async def test_wallet_cannot_use_old_confirmation(self):
+        cb=SimpleNamespace(answer=AsyncMock())
+        state=SimpleNamespace(get_data=AsyncMock(return_value={"payment":"з балансу"}))
+        with patch.object(flow,"_finalize",new_callable=AsyncMock) as finish:
+            await flow.confirm_order(cb,state)
+            finish.assert_not_awaited()
+            cb.answer.assert_awaited_once()
+
+    def test_wallet_menu_option(self):
+        callbacks=lambda kb:[b.callback_data for row in kb.inline_keyboard for b in row]
+        self.assertIn("pay:з балансу",callbacks(keyboards.payment_kb(True)))
+        self.assertNotIn("pay:з балансу",callbacks(keyboards.payment_kb(False)))
+        self.assertIn("wallet:open",callbacks(keyboards.main_menu(1)))
+        self.assertIn("pay:післяплата",callbacks(keyboards.payment_kb(True)))
+
+    def test_multi_item_row_snapshot(self):
+        user=SimpleNamespace(id=123,username="test",full_name="Test")
+        data={"sale_price":12000,"cod_amount":3000,"fio":"Test Test","phone":"0000000000",
+              "city":{"name":"Test City"},"warehouse":{"name":"Test office"}}
+        cart=[{"article":"A","qty":2,"unit_sale_price":4000},{"article":"B","qty":1,"unit_sale_price":4000}]
+        def lookup(article):
+            return {"article":article,"model_ua":"Test","price":2500 if article=="A" else 3000}
+        with patch.object(flow.catalog,"by_article",side_effect=lookup),patch.object(flow.catalog,"drop_price",side_effect=lambda item,uid:item["price"]),patch.object(flow.catalog,"size_label",return_value="2 м"):
+            rows=checkout.prepare_rows(flow,user,data,cart,101,"test-tx",5000)
+        self.assertEqual(sum(row["price_drop"] for row in rows),8000)
+        self.assertTrue(all(row["cod_amount"]==3000 for row in rows))
+        self.assertTrue(all("Баланс ID: test-tx" in row["comment"] for row in rows))
+        self.assertTrue(all(row["payment_proof"]=="списано з балансу" for row in rows))
