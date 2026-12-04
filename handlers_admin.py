@@ -752,20 +752,24 @@ async def cmd_id(msg: Message):
 
 
 
-@router.message(Command("registry_lana"))
+@router.message(Command("registry_lana", "registry", "registry_other"))
 async def cmd_registry_lana(msg: Message):
-    """Створити один реєстр Lana; /registry_lana preview — лише звірка."""
+    """Окремі реєстри Lana і решти дропшиперів; preview не створює ТТН."""
     if not msg.from_user or not _is_admin(msg.from_user.id):
         return
     import lana_registry
     import logging
-    args = (msg.text or "").split()[1:]
+    parts = (msg.text or "").split()
+    command = parts[0].split("@", 1)[0].lower() if parts else ""
+    scope = "lana" if command == "/registry_lana" else "other"
+    args = parts[1:]
     if args not in ([], ["preview"], ["create"]):
-        await msg.answer("Використання: /registry_lana або /registry_lana preview")
+        await msg.answer(f"Використання: {command} або {command} preview", parse_mode=None)
         return
-    await msg.answer("Звіряю всі замовлення Lana з Новою Поштою…")
+    label = "Lana" if scope == "lana" else "всіх дропшиперів, крім Lana"
+    await msg.answer(f"Звіряю замовлення {label} з Новою Поштою…")
     try:
-        lines = await lana_registry.run(preview=args == ["preview"])
+        lines = await lana_registry.run(preview=args == ["preview"], scope=scope)
     except lana_registry.RegistryError as e:
         await msg.answer(str(e), parse_mode=None)
         return
