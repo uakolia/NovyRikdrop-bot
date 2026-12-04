@@ -749,3 +749,36 @@ async def cmd_catalog(msg: Message):
 async def cmd_id(msg: Message):
     await msg.answer(f"ID цього чату: <code>{msg.chat.id}</code>\n"
                      f"Ваш ID: <code>{msg.from_user.id}</code>")
+
+
+
+@router.message(Command("registry_lana"))
+async def cmd_registry_lana(msg: Message):
+    """Створити один реєстр Lana; /registry_lana preview — лише звірка."""
+    if not msg.from_user or not _is_admin(msg.from_user.id):
+        return
+    import lana_registry
+    import logging
+    args = (msg.text or "").split()[1:]
+    if args not in ([], ["preview"], ["create"]):
+        await msg.answer("Використання: /registry_lana або /registry_lana preview")
+        return
+    await msg.answer("Звіряю всі замовлення Lana з Новою Поштою…")
+    try:
+        lines = await lana_registry.run(preview=args == ["preview"])
+    except lana_registry.RegistryError as e:
+        await msg.answer(str(e), parse_mode=None)
+        return
+    except Exception:
+        logging.getLogger(__name__).warning("Lana registry check failed")
+        await msg.answer("Не вдалося завершити перевірку. Перевірте кабінет НП перед повтором; ТТН не редагувалися.", parse_mode=None)
+        return
+    # No HTML interpolation and no recipient names or phone numbers.
+    chunk = ""
+    for line in lines:
+        if len(chunk) + len(line) + 1 > 3900:
+            await msg.answer(chunk, parse_mode=None)
+            chunk = ""
+        chunk += line[:3800] + "\n"
+    if chunk:
+        await msg.answer(chunk, parse_mode=None)
