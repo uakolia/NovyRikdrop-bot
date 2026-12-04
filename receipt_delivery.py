@@ -2,6 +2,8 @@
 from collections import defaultdict
 from contextlib import closing
 from decimal import Decimal
+from datetime import datetime
+from zoneinfo import ZoneInfo
 import os
 from uuid import UUID
 from urllib.parse import quote
@@ -13,6 +15,30 @@ import novapay_receipts as nr
 PRE_PICKUP = {"1", "4", "41", "5", "6", "7", "8", "12", "101", "104", "111", "112"}
 
 
+KYIV = ZoneInfo("Europe/Kyiv")
+FIRST_PICKUP = datetime(2026, 12, 4, tzinfo=KYIV)
+
+
+def eligible_pickup_time(raw, now):
+    if not isinstance(raw, str) or not raw.strip():
+        return False
+    raw = raw.strip()
+    try:
+        pickup = datetime.fromisoformat(raw)
+    except ValueError:
+        for fmt in ("%d.%m.%Y %H:%M:%S", "%d.%m.%Y %H:%M", "%d.%m.%Y"):
+            try:
+                pickup = datetime.strptime(raw, fmt)
+                break
+            except ValueError:
+                continue
+        else:
+            return False
+    if pickup.tzinfo is None:
+        pickup = pickup.replace(tzinfo=KYIV)
+    return FIRST_PICKUP <= pickup <= now
+
+
 async def claimed(db, ttn, sender):
     import np_tracking
     data = await np_tracking.fetch_statuses([{"ttn": ttn, "phone": sender}])
@@ -20,7 +46,9 @@ async def claimed(db, ttn, sender):
     if code in np_tracking.REFUSAL_CODES | np_tracking.DEAD_CODES:
         with db:
             db.execute("UPDATE drafts SET state='closed' WHERE ttn=? AND state='linked'", (ttn,))
-    return code in np_tracking.RECEIVED_CODES
+    return code in np_tracking.RECEIVED_CODES and eligible_pickup_time(
+        data[ttn].get("pickup_time"), datetime.now(KYIV)
+    )
 
 
 async def include_outstanding():
@@ -92,11 +120,16 @@ async def send_ready(db, headers, row):
         raise ValueError("Невідповідність фіскального чека")
     token = os.environ["SMSCLUB_SMS_TOKEN"]
     phone = payload["receipt_body"]["delivery"]["phone"]
+    carrier_phone = str(waybill.get("recipientPhone") or "").strip().lstrip("+")
+    if carrier_phone != phone:
+        raise ValueError("Номер отримувача експрес-накладної не збігається із замовленням")
     if not re.fullmatch(r"380[0-9]{9}", phone):
         raise ValueError("Перевірте номер покупця")
     fiscal_url = "https://check.checkbox.ua/" + quote(str(receipt["fiscal_code"]), safe="")
     message = {"src_addr": os.environ["SMSCLUB_SMS_SENDER"], "phone": [phone],
                "message": f"Ваш фіскальний чек: {fiscal_url}"}
+    if not await claimed(db, ttn, payload["senderPhone"]):
+        return
     with db:
         if not db.execute("UPDATE drafts SET state='sms_sending' WHERE ttn=? AND state='linked'", (ttn,)).rowcount:
             return

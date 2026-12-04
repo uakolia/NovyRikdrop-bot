@@ -56,8 +56,8 @@ class PaymentControlTests(unittest.TestCase):
             import np_tracking
         ttn = self.shipment["ttn"]
         for code in ("", "3", "7", "8", "9", "10", "11", "103", "106"):
-            fetch = AsyncMock(return_value={ttn: {"code": code}})
-            with self.subTest(code=code), patch.object(np_tracking, "fetch_statuses", fetch), patch.dict(sys.modules, np_tracking=np_tracking):
+            fetch = AsyncMock(return_value={ttn: {"code": code, "pickup_time": "04.12.2026 00:00:00"}})
+            with self.subTest(code=code), patch.object(np_tracking, "fetch_statuses", fetch), patch.dict(sys.modules, np_tracking=np_tracking), patch.object(receipt_delivery, "eligible_pickup_time", return_value=True):
                 allowed = asyncio.run(receipt_delivery.claimed(MagicMock(), ttn, "380501234567"))
                 self.assertEqual(allowed, code in {"9", "10", "11"})
 
@@ -69,3 +69,15 @@ class PaymentControlTests(unittest.TestCase):
         self.assertTrue(all(item["is_return"] is False for item in body["goods"]))
         self.assertEqual(body["delivery"], {})
         self.assertEqual(body["payments"][0]["value"], 1189000)
+
+    def test_pickup_cutoff_is_kyiv_time_and_fails_closed(self):
+        from receipt_delivery import eligible_pickup_time, KYIV
+        from datetime import datetime
+        now = datetime(2026, 12, 5, 1, tzinfo=KYIV)
+        for value, expected in [
+            ("03.12.2026 23:59:59", False), ("04.12.2026 00:00:00", True),
+            ("2026-12-03T21:59:59Z", False), ("2026-12-03T22:00:00Z", True),
+            ("2026-12-06T10:00:00", False), (None, False), ("", False), ("?", False)
+        ]:
+            with self.subTest(value=value):
+                self.assertEqual(eligible_pickup_time(value, now), expected)

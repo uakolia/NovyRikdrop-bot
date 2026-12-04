@@ -169,7 +169,8 @@ async def fetch_statuses(docs: list[dict]) -> dict:
             ttn = str(row.get("Number") or "").strip()
             if ttn:
                 out[ttn] = {"status": str(row.get("Status") or "").strip(),
-                            "code": str(row.get("StatusCode") or "").strip()}
+                            "code": str(row.get("StatusCode") or "").strip(),
+                            "pickup_time": row.get("RecipientDateTime")}
     return out
 
 
