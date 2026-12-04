@@ -50,11 +50,11 @@ def database():
         ttn TEXT PRIMARY KEY, order_no TEXT UNIQUE, payload TEXT, state TEXT, provider_id TEXT)""")
     db.execute("CREATE TABLE IF NOT EXISTS delivery_checks (ttn TEXT PRIMARY KEY, checked INTEGER)")
     db.execute("CREATE TABLE IF NOT EXISTS sms_messages (ttn TEXT PRIMARY KEY, message_id TEXT NOT NULL)")
-    db.execute("CREATE TABLE IF NOT EXISTS unclaimed_waybills (ttn TEXT PRIMARY KEY)")
+    db.execute("CREATE TABLE IF NOT EXISTS newly_issued_waybills (ttn TEXT PRIMARY KEY)")
     return db
 
 
-def queue(rows, shipment, *, observed_unclaimed=False):
+def queue(rows, shipment):
     if not shipment.get("payment_control"):
         return
     ttn = str(shipment["ttn"] or "")
@@ -67,9 +67,9 @@ def queue(rows, shipment, *, observed_unclaimed=False):
         old = db.execute("SELECT payload FROM drafts WHERE ttn=?", (ttn,)).fetchone()[0]
         if old != payload:
             raise ValueError("Змінено дані ТТН, перевірте проєкт чека")
-        # Freshly issued waybill, or a positive pre-pickup carrier observation.
-        if inserted or observed_unclaimed:
-            db.execute("INSERT OR IGNORE INTO unclaimed_waybills VALUES (?)", (ttn,))
+        # Only a new insert from a successful TTN creation may enroll a shipment.
+        if inserted:
+            db.execute("INSERT OR IGNORE INTO newly_issued_waybills VALUES (?)", (ttn,))
 
 
 def checkbox_payload(raw):
@@ -85,10 +85,10 @@ async def process(bot):
     from http_client import session
     import config
     with closing(database()) as db:
-        row = db.execute("SELECT ttn, payload FROM drafts WHERE ttn IN (SELECT ttn FROM unclaimed_waybills) AND state='pending' ORDER BY rowid LIMIT 1").fetchone()
+        row = db.execute("SELECT ttn, payload FROM drafts WHERE ttn IN (SELECT ttn FROM newly_issued_waybills) AND state='pending' ORDER BY rowid LIMIT 1").fetchone()
         delivery = db.execute("""SELECT d.ttn, d.payload, d.provider_id, d.state FROM drafts d
-            LEFT JOIN delivery_checks c ON c.ttn=d.ttn WHERE (state='sms_submitted' OR
-                (state='linked' AND d.ttn IN (SELECT ttn FROM unclaimed_waybills)))
+            LEFT JOIN delivery_checks c ON c.ttn=d.ttn WHERE state IN ('sms_submitted','linked')
+            AND d.ttn IN (SELECT ttn FROM newly_issued_waybills)
             AND coalesce(c.checked,0) < ? ORDER BY coalesce(c.checked,0) LIMIT 1""",
             (int(time.time())-300,)).fetchone()
         if not row and not delivery:
@@ -136,16 +136,8 @@ async def process(bot):
 
 async def run(bot):
     import config
-    from receipt_delivery import include_outstanding
-    next_scan = 0
     while True:
         try:
-            if time.monotonic() >= next_scan:
-                next_scan = time.monotonic() + 1800
-                try:
-                    await include_outstanding()
-                except Exception as exc:
-                    log.warning("Outstanding NovaPay scan: %s", type(exc).__name__)
             with closing(database()) as db:
                 # An interrupted/ambiguous POST must be reconciled before any repeat.
                 reasons = {
@@ -156,7 +148,7 @@ async def run(bot):
                     "sms_failed": "SMS Club повідомив про невдалу доставку SMS.",
                 }
                 for ttn, state in db.execute(
-                    "SELECT ttn, state FROM drafts WHERE state IN (?, ?, ?, ?, ?)", tuple(reasons)
+                    "SELECT ttn, state FROM drafts WHERE ttn IN (SELECT ttn FROM newly_issued_waybills) AND state IN (?, ?, ?, ?, ?)", tuple(reasons)
                 ).fetchall():
                     if config.ADMIN_CHAT_ID:
                         await bot.send_message(config.ADMIN_CHAT_ID,

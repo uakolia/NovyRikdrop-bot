@@ -32,21 +32,22 @@ class PaymentControlTests(unittest.TestCase):
                 with sqlite3.connect(Path(d)/"novapay-receipts.sqlite3") as db:
                     self.assertEqual(db.execute("select count(*) from drafts").fetchone()[0], 1)
 
-    def test_legacy_queue_needs_post_rollout_pre_pickup_observation(self):
+    def test_legacy_queue_cannot_be_enrolled_again(self):
         import sys, types
         with tempfile.TemporaryDirectory() as d:
             store = types.SimpleNamespace(db_path=lambda name: Path(d) / name)
             with patch.dict(sys.modules, order_storage=store):
                 nr.queue(self.rows, self.shipment)
                 with nr.database() as db:
-                    db.execute("DELETE FROM unclaimed_waybills")
+                    db.execute("DELETE FROM newly_issued_waybills")
                 nr.queue(self.rows, self.shipment)
                 with nr.database() as db:
-                    self.assertEqual(db.execute("SELECT count(*) FROM unclaimed_waybills").fetchone(), (0,))
-                nr.queue(self.rows, self.shipment, observed_unclaimed=True)
+                    self.assertEqual(db.execute("SELECT count(*) FROM newly_issued_waybills").fetchone(), (0,))
+                fresh = dict(self.shipment, ttn="20450000000001")
+                nr.queue([dict(self.rows[0], order_no=43)], fresh)
                 with nr.database() as db:
-                    self.assertEqual(db.execute("SELECT ttn FROM unclaimed_waybills").fetchone(),
-                                     (self.shipment["ttn"],))
+                    self.assertEqual(db.execute("SELECT ttn FROM newly_issued_waybills").fetchall(),
+                                     [(fresh["ttn"],)])
 
     def test_only_pickup_codes_authorize_delivery(self):
         import asyncio, sys

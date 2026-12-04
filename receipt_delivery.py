@@ -1,7 +1,4 @@
-"""Prepare outstanding NovaPay waybills and send issued receipts via SMS Club."""
-from collections import defaultdict
-from contextlib import closing
-from decimal import Decimal
+"""Send eligible issued NovaPay receipts via SMS Club."""
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import os
@@ -12,7 +9,6 @@ import re
 import novapay_receipts as nr
 
 
-PRE_PICKUP = {"1", "4", "41", "5", "6", "7", "8", "12", "101", "104", "111", "112"}
 
 
 KYIV = ZoneInfo("Europe/Kyiv")
@@ -49,45 +45,6 @@ async def claimed(db, ttn, sender):
     return code in np_tracking.RECEIVED_CODES and eligible_pickup_time(
         data[ttn].get("pickup_time"), datetime.now(KYIV)
     )
-
-
-async def include_outstanding():
-    import catalog
-    import novaposhta
-    import np_store
-    import sheets_store
-    rows, err = await sheets_store.fetch_orders(0, 1000000)
-    if err:
-        raise RuntimeError("Не вдалося прочитати замовлення")
-    orders = defaultdict(list)
-    with closing(nr.database()) as db:
-        known = {r[0] for r in db.execute("SELECT ttn FROM unclaimed_waybills")}
-    for row in rows:
-        ttn = str(row.get("ttn") or "").strip()
-        if ttn.isdigit() and len(ttn) == 14 and ttn not in known:
-            orders[ttn].append(row)
-    sender = np_store.get("phone")
-    numbers = list(orders)
-    for offset in range(0, len(numbers), 100):
-        docs = [{"DocumentNumber": n, "Phone": sender} for n in numbers[offset:offset+100]]
-        tracking = await novaposhta._call("TrackingDocument", "getStatusDocuments", {"Documents": docs})
-        for entry in tracking:
-            ttn = str(entry.get("Number", ""))
-            if ttn not in orders or str(entry.get("StatusCode")) not in PRE_PICKUP:
-                continue
-            amount = Decimal(str(entry.get("AfterpaymentOnGoodsCost") or 0))
-            if amount <= 0:
-                continue
-            group = orders[ttn]
-            if not any("ялинк" in catalog.category_of({"article":str(r.get("article") or ""), "model_ua":str(r.get("product") or "")}).lower() for r in group):
-                continue
-            if len({str(r["order_no"]) for r in group}) != 1:
-                nr.log.warning("Conflicting order numbers for TTN %s", ttn)
-                continue
-            try:
-                nr.queue(group, {"ttn":ttn, "sender_phone":sender,"payment_control":amount}, observed_unclaimed=True)
-            except Exception:
-                nr.log.exception("Перевірте проєкт чека для ТТН %s", ttn)
 
 
 async def send_ready(db, headers, row):
