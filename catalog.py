@@ -252,16 +252,15 @@ _TTN_PLURAL = {
 
 
 def ttn_description_multi(items, user_id: int | None = None) -> str:
-    """Опис однієї накладної на кілька позицій.
+    """Опис ТТН на кілька позицій; персональні назви мають пріоритет.
 
-    items = [(товар, кількість)]. Персональні назви тут не влізуть, тому
-    перелічуємо артикули: «Штучні ялинки: Cr6G-220 ×1, Cr3P-210 ×2».
-    Артикули — оригінальні рядки прайсу, їх і знає фабрика.
-
-    Якщо категорії різні — пишемо «Новорічний декор». Ліміт НП 100 символів:
-    ріжемо по межі позиції й дописуємо «+N поз.», щоб артикул не розірвався
-    посередині.
+    Для дропшиперів із власними назвами джерело — «Назви товарів»:
+    артикул > модель > персональна назва із залишків. Без власної назви
+    позицію позначаємо артикулом, а не вигаданою назвою.
     """
+    import aliases
+    import stock
+
     items = [(it, int(q)) for it, q in items if it]
     if not items:
         return ""
@@ -272,11 +271,62 @@ def ttn_description_multi(items, user_id: int | None = None) -> str:
     head = (_TTN_PLURAL.get(next(iter(kinds)), next(iter(kinds)))
             if len(kinds) == 1 else "Новорічний декор")
 
+    names = aliases.for_user(user_id) if user_id is not None else {}
+    entries = []
+    for it, qty in items:
+        art = it["article"]
+        alias = (names.get(article_key.canon(art))
+                 or names.get(article_key.canon(it.get("model_ua"))))
+        # Залишаємо старий формат для дропшиперів без налаштованих aliases.
+        # Для тих, хто має власні назви, дозволяємо персональну назву
+        # із залишків лише як запасне джерело, не замість явного alias.
+        own = stock.cached_name(user_id, art) if names and not alias else ""
+        if own and article_key.canon(strip_size(own)) == article_key.canon(it.get("model_ua")):
+            own = ""
+        name = strip_size(alias or own) if alias or own else ""
+        size = size_label(it)
+        if size == art:
+            size = ""
+        entries.append((name, size, art, qty))
+
+    if any(name for name, _, _, _ in entries):
+        # Спочатку повний варіант; якщо не вміщається, зберігаємо
+        # персональні назви, кількості та ідентифікатор кожної позиції.
+        full = []
+        by_article = []
+        by_size = []
+        identities = {}
+        for name, size, art, qty in entries:
+            if not name:
+                part = f"{art} ×{qty}"
+                full.append(part)
+                by_article.append(part)
+                by_size.append(part)
+                continue
+            label = f"{name} {size}".strip()
+            full.append(f"{label} ({art}) ×{qty}")
+            by_article.append(f"{name} ({art}) ×{qty}")
+            by_size.append(f"{label} ×{qty}" if size else f"{name} ({art}) ×{qty}")
+            if size:
+                identities.setdefault(article_key.canon(label), set()).add(article_key.canon(art))
+
+        options = [full, by_article]
+        if all(len(arts) == 1 for arts in identities.values()):
+            options.append(by_size)
+        for parts in options:
+            result = f"{head}: {', '.join(parts)}"
+            if len(result) <= 100:
+                return result
+        # Не втрачаємо назви або позиції мовчки. Замовлення лишається
+        # в таблиці; оператор може уточнити опис чи розділити відправлення.
+        raise ValueError("Персональні назви всіх товарів не вміщуються в 100 символів ТТН. Потрібна ручна перевірка опису.")
+
+    # Старий формат для замовлень без персональних назв.
     parts = [f"{it['article']} ×{q}" for it, q in items]
     out = f"{head}: {parts[0]}"
     for i, part in enumerate(parts[1:], start=1):
         candidate = f"{out}, {part}"
-        left = len(parts) - i - 1          # скільки ще лишиться після цієї
+        left = len(parts) - i - 1
         tail = f" +{left} поз." if left else ""
         if len(candidate) + len(tail) <= 100:
             out = candidate
