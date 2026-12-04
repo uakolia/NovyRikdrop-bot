@@ -51,6 +51,7 @@ def database():
     db.execute("CREATE TABLE IF NOT EXISTS delivery_checks (ttn TEXT PRIMARY KEY, checked INTEGER)")
     db.execute("CREATE TABLE IF NOT EXISTS sms_messages (ttn TEXT PRIMARY KEY, message_id TEXT NOT NULL)")
     db.execute("CREATE TABLE IF NOT EXISTS newly_issued_waybills (ttn TEXT PRIMARY KEY)")
+    db.execute("CREATE TABLE IF NOT EXISTS checkbox_diagnostics (ttn TEXT PRIMARY KEY, detail TEXT NOT NULL)")
     return db
 
 
@@ -136,16 +137,30 @@ async def process(bot, shifts):
         with db:
             if not db.execute("UPDATE drafts SET state='sending' WHERE ttn=? AND state='pending'", (ttn,)).rowcount:
                 return True
-        async with session().post(f"{API}/ettn", headers=headers, json=provider_payload) as response:
-            if response.status >= 400:
-                log.warning("Checkbox ETTN %s: HTTP %s", ttn, response.status)
-                if response.status == 422:
-                    with db:
-                        db.execute("UPDATE drafts SET state='validation_failed' WHERE ttn=?", (ttn,))
-            response.raise_for_status()
-            result = await response.json()
-        if str(result.get("ettnNumber")) != ttn or not result.get("id") or result.get("totalSum") != json.loads(payload)["receipt_body"]["payments"][0]["value"]:
-            raise ValueError("Checkbox не підтвердив номер ТТН і суму")
+        detail = "Не отримано відповіді на запит до Checkbox."
+        try:
+            async with session().post(f"{API}/ettn", headers=headers, json=provider_payload) as response:
+                detail = f"Checkbox відповів HTTP {response.status}."
+                response.raise_for_status()
+                detail += " Відповідь не вдалося прочитати."
+                result = await response.json()
+            mismatch = []
+            if not isinstance(result, dict):
+                raise ValueError("Checkbox: unexpected response")
+            if str(result.get("ettnNumber")) != ttn:
+                mismatch.append("номер ТТН")
+            if not result.get("id"):
+                mismatch.append("ID проєкту")
+            if result.get("totalSum") != provider_payload["receipt_body"]["payments"][0]["value"]:
+                mismatch.append("сума")
+            if mismatch:
+                detail = "У відповіді Checkbox не підтверджено: " + ", ".join(mismatch) + "."
+                raise ValueError("Checkbox: mismatched draft")
+        except Exception:
+            with db:
+                db.execute("INSERT OR REPLACE INTO checkbox_diagnostics VALUES (?, ?)", (ttn, detail))
+            log.warning("Checkbox ETTN %s: %s", ttn, detail)
+            raise
         with db:
             db.execute("UPDATE drafts SET state='linked', provider_id=? WHERE ttn=?", (result["id"], ttn))
     return True
@@ -170,8 +185,10 @@ async def run(bot):
                     "SELECT ttn, state FROM drafts WHERE ttn IN (SELECT ttn FROM newly_issued_waybills) AND state IN (?, ?, ?, ?, ?)", tuple(reasons)
                 ).fetchall():
                     if config.ADMIN_CHAT_ID:
+                        diagnostic = db.execute("SELECT detail FROM checkbox_diagnostics WHERE ttn=?", (ttn,)).fetchone()
+                        reason = diagnostic[0] if state == "sending" and diagnostic else reasons[state]
                         await bot.send_message(config.ADMIN_CHAT_ID,
-                            f"⚠️ ТТН {ttn}: {reasons[state]} Автоповтор призупинено.")
+                            f"⚠️ ТТН {ttn}: {reason} Автоповтор призупинено.")
                         with db:
                             db.execute("UPDATE drafts SET state='review' WHERE ttn=? AND state=?", (ttn, state))
             busy = await process(bot, shifts)
