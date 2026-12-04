@@ -100,7 +100,10 @@ async def input_price(msg, state):
         return await show_price(msg, state)
     total = sum(int(c["unit_sale_price"])*int(c["qty"]) for c in cart)
     await state.update_data(sale_price=total)
-    if data["payment"] == "часткова":
+    if data["payment"] == "з балансу":
+        import wallet_checkout
+        await wallet_checkout.show_cod(msg,state)
+    elif data["payment"] == "часткова":
         await flow.show_prepaid(msg, state)
     elif data["payment"] == "передплата":
         await state.update_data(prepaid=total, cod_amount=0)

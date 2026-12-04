@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parent
 EXPECTED = {
     'catalog.py': '5ca11e355cd96bab320663d4cf37bf7a11efbae3',
     'catalog_parser.py': '8836fb06e819dc2f206a8f5a4e9ad5cd1d0f575b',
-    'main.py': '65bc5c0b6c5038fd42bd1799bce575cac687b48e',
+    'main.py': '78c58b85eadf2cbc13e67ba1ce9b7e5285816326',
     'warehouse_sync.py': '1f69273c12003150b14a49ff6c934ccfe4c0204a',
     'handlers_admin.py': 'bae02811845234c453a8aba4eedc6e25ac415468',
 }

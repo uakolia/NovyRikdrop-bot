@@ -17,6 +17,7 @@ def main_menu(user_id: int | None = None):
         rows.append([InlineKeyboardButton(text=label, callback_data="ai:new")])
     return InlineKeyboardMarkup(inline_keyboard=rows + [
         [InlineKeyboardButton(text="📋 Мої замовлення", callback_data="my:orders")],
+        [InlineKeyboardButton(text="💳 Мій баланс", callback_data="wallet:open")],
         [InlineKeyboardButton(text="ℹ️ Допомога", callback_data="help")],
         [InlineKeyboardButton(text="✍️ Повідомити про проблему",
                               callback_data="support:new")],
@@ -86,8 +87,9 @@ def qty_kb():
     ])
 
 
-def payment_kb():
-    return InlineKeyboardMarkup(inline_keyboard=[
+def payment_kb(wallet_available=False):
+    rows = [[InlineKeyboardButton(text="💳 Оплата з балансу", callback_data="pay:з балансу")]] if wallet_available else []
+    return InlineKeyboardMarkup(inline_keyboard=rows + [
         [InlineKeyboardButton(text="📦 Післяплата (вся сума при отриманні)",
                               callback_data="pay:післяплата")],
         [InlineKeyboardButton(text="🔸 Часткова передплата",

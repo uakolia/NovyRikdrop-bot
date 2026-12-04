@@ -19,6 +19,9 @@ on:
       - 'keyboards.py'
       - 'config.py'
       - 'test_ai_order_*.py'
+      - 'wallet_*.py'
+      - 'handlers_wallet.py'
+      - 'test_wallet*.py'
       - '.github/workflows/ai-order-pilot-checks.yml'
   workflow_dispatch:
 
@@ -36,6 +39,8 @@ jobs:
         run: python -m compileall -q .
       - name: Run AI extraction and validation tests
         run: python -m unittest -v test_ai_order_core.py test_ai_order_extract.py test_ai_order_access.py test_ai_order_live_copy.py
+      - name: Verify durable wallet and checkout
+        run: python -m unittest -v test_wallet.py test_wallet_checkout.py
       - name: Verify Lana registry safety
         run: python -m unittest -v test_lana_registry.py
       - name: Verify personalized multi-product TTN descriptions

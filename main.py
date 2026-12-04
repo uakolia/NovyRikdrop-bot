@@ -145,6 +145,8 @@ async def main():
     dp.message.middleware(gate)
     dp.callback_query.middleware(gate)
     dp.include_router(admin.router)
+    import handlers_wallet
+    dp.include_router(handlers_wallet.router)
     dp.include_router(support.router)
     dp.include_router(myorders.router)
     dp.include_router(start.router)
@@ -162,6 +164,7 @@ async def main():
     poller = asyncio.create_task(np_tracking.run_forever(bot))
     syncer = asyncio.create_task(sync_forever())
     wh_syncer = asyncio.create_task(warehouse_sync.run_forever(bot))
+    wallet_task = asyncio.create_task(handlers_wallet.worker(bot))
 
     # HTTP-сервер (health-check для хостингу + вебхук Weblium)
     app = make_app(bot)
@@ -182,6 +185,8 @@ async def main():
         poller.cancel()
         syncer.cancel()
         wh_syncer.cancel()
+        wallet_task.cancel()
+        await asyncio.gather(wallet_task, return_exceptions=True)
         await runner.cleanup()
         await http_client.close()      # одна спільна сесія на весь бот
 
