@@ -262,6 +262,13 @@ async def available(user_id, article: str) -> int | None:
 async def order_limit(user_id, article: str) -> int | None:
     """Передзамовлення — облік, а не ліміт продажу. Складський залишок — ліміт."""
     row = await row_for(user_id, article)
+    # Lana may sell any tree as a preorder, even without a personal stock row.
+    import os
+    import catalog
+    lana_id = (os.getenv("WALLET_LANA_ID") or "").strip()
+    item = catalog.by_article(article)
+    if lana_id.isdigit() and str(user_id) == lana_id and item and "ялинки" in catalog.category_of(item).casefold():
+        return None
     return None if row is not None or article_key.canon(article) == article_key.canon("Cr6custom-280") else sheet_stock(article)
 
 
