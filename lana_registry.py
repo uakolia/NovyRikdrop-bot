@@ -16,7 +16,6 @@ import catalog
 import config
 import novaposhta as np
 import np_store
-import np_tracking
 import sheets_api
 
 log = logging.getLogger(__name__)
@@ -151,37 +150,123 @@ def valid_ref(value):
         return False
 
 
+def diagnostic(exc):
+    """Show useful read errors without API keys, phone numbers or full refs."""
+    if not isinstance(exc, np.NPError):
+        return type(exc).__name__
+    s = str(exc)
+    key = np_store.get("api_key")
+    if key:
+        s = s.replace(key, "[приховано]")
+    s = re.sub(r"https?://\S+", "[URL]", s)
+    s = re.sub(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F-]{27,}\b", "[Ref]", s)
+    s = re.sub(r"\b[A-Za-z0-9_=-]{24,}\b", "[приховано]", s)
+    s = re.sub(r"\+?\d{9,}", "[номер]", s)
+    return " ".join(s.split())[:350] or "невідома помилка НП"
+
+
+async def np_read(model, method, props):
+    for attempt in range(3):
+        try:
+            data = await np._call(model, method, props)
+            if not isinstance(data, list) or any(not isinstance(d, dict) for d in data):
+                raise RegistryError(f"НП {model}.{method}: невідомий формат відповіді.")
+            return data
+        except np.NPError as e:
+            message = diagnostic(e)
+            transient = any(x in message.casefold() for x in
+                            ("too many requests", "тимчасово", "не вдалося отримати відповідь",
+                             "timeout", "rate limit", "429", "503"))
+            if transient and attempt < 2:
+                await asyncio.sleep(2 ** (attempt + 1))
+                continue
+            raise RegistryError(f"НП {model}.{method}: {message}") from None
+        except RegistryError:
+            raise
+        except Exception as e:
+            raise RegistryError(f"НП {model}.{method}: {diagnostic(e)}") from None
+
+
+async def tracking_statuses(groups):
+    # Status-only lookup does not require the recipient phone. Avoid sending
+    # malformed numbers from historic rows or exposing customer data.
+    out = {}
+    numbers = list(groups)
+    for start in range(0, len(numbers), 50):
+        chunk = numbers[start:start + 50]
+        data = await np_read("TrackingDocument", "getStatusDocuments", {
+            "Documents": [{"DocumentNumber": n} for n in chunk],
+        })
+        for d in data:
+            n = ident(d.get("Number"))
+            if n in chunk:
+                out[n] = {"code": ident(d.get("StatusCode")), "status": text(d.get("Status"))}
+    return out
+
+
 async def documents_for(groups):
-    """Read the relevant period, never infer missing membership as empty."""
+    """Read exact waybills first, use bounded date pagination as fallback.
+
+    Never infer that a missing waybill is unregistered. All lookups are
+    read-only; the original membership and sender checks stay mandatory.
+    """
     if not groups:
         return {}
     today = config.now().date()
-    dates = [parsed_date(r.get("created_at")) for rs in groups.values() for r in rs]
-    known = [d for d in dates if d is not None and d <= today]
-    # Unknown order date: look back one year; any unresolved TTN is excluded.
-    start = min(known or [today - timedelta(days=365)])
-    if any(d is None for d in dates):
-        start = min(start, today - timedelta(days=365))
-    start = max(start - timedelta(days=1), today - timedelta(days=366))
     found = {}
-    while start <= today:
-        end = min(today, start + timedelta(days=6))
-        data = await np._call("InternetDocument", "getDocumentList", {
-            "DateTimeFrom": start.strftime("%d.%m.%Y"),
-            "DateTimeTo": end.strftime("%d.%m.%Y"),
-            "GetFullList": "1",
-        })
-        if not isinstance(data, list) or any(not isinstance(d, dict) for d in data):
-            raise RegistryError("Невідомий формат списку накладних НП. Реєстр не створено.")
+
+    def absorb(data, wanted):
         for d in data:
-            number = ident(d.get("IntDocNumber"))
-            if number in groups:
-                if number in found and found[number] != d:
-                    raise RegistryError("НП повернула суперечливі дані ТТН " + number)
-                found[number] = d
+            n = ident(d.get("IntDocNumber"))
+            if n not in wanted:
+                continue
+            if n in found and found[n] != d:
+                raise RegistryError("НП повернула суперечливі дані для ТТН " + n)
+            found[n] = d
+
+    # A small number of pending shipments can be looked up without fetching
+    # unrelated customer records. A provider may ignore the optional filter;
+    # validate the returned IntDocNumber in every case.
+    if len(groups) <= 15:
+        for n, rows in groups.items():
+            known = [d for d in (parsed_date(r.get("created_at")) for r in rows)
+                     if d is not None and d <= today]
+            start = max(min(known or [today]) - timedelta(days=1), today - timedelta(days=366))
+            try:
+                data = await np_read("InternetDocument", "getDocumentList", {
+                    "IntDocNumber": n, "DateTimeFrom": start.strftime("%d.%m.%Y"),
+                    "DateTimeTo": today.strftime("%d.%m.%Y"),
+                    "Page": "1", "GetFullList": "0",
+                })
+                absorb(data, {n})
+            except RegistryError as e:
+                log.warning("Lana exact lookup failed: %s", e)
+                break
         if len(found) == len(groups):
-            break
-        start = end + timedelta(days=1)
+            return found
+
+    dates = [parsed_date(r.get("created_at")) for n, rs in groups.items()
+             if n not in found for r in rs]
+    known = [d for d in dates if d is not None and d <= today]
+    earliest = max(min(known or [today - timedelta(days=365)]) - timedelta(days=1),
+                   today - timedelta(days=366))
+    if any(d is None for d in dates):
+        earliest = today - timedelta(days=366)
+    end = today
+    while end >= earliest and len(found) < len(groups):
+        start = max(earliest, end - timedelta(days=6))
+        for page in range(1, 51):
+            data = await np_read("InternetDocument", "getDocumentList", {
+                "DateTimeFrom": start.strftime("%d.%m.%Y"),
+                "DateTimeTo": end.strftime("%d.%m.%Y"),
+                "Page": str(page), "GetFullList": "0",
+            })
+            absorb(data, set(groups) - set(found))
+            if len(data) < 100 or len(found) == len(groups):
+                break
+        else:
+            raise RegistryError("НП повертає забагато сторінок накладних; перевірку зупинено.")
+        end = start - timedelta(days=1)
     return found
 
 
@@ -232,10 +317,16 @@ def assess(groups, statuses, documents, names, stock_names, sender):
 async def collect():
     if not sheets_api.enabled():
         raise RegistryError("Потрібен прямий доступ до таблиці замовлень Google Sheets.")
-    bootstrap, err = await sheets_api.read_all()
+    try:
+        bootstrap, err = await sheets_api.read_all()
+    except Exception as e:
+        raise RegistryError("Google Sheets, дропшипери/назви: " + type(e).__name__) from None
     if err or not isinstance(bootstrap, dict):
         raise RegistryError("Не вдалося прочитати дропшиперів та персональні назви.")
-    rows, err = await sheets_api.read_orders(0, limit=None)
+    try:
+        rows, err = await sheets_api.read_orders(0, limit=None)
+    except Exception as e:
+        raise RegistryError("Google Sheets, замовлення: " + type(e).__name__) from None
     if err or not isinstance(rows, list):
         raise RegistryError("Не вдалося прочитати всі замовлення.")
     uid = find_lana(bootstrap.get("dropshippers", []), rows)
@@ -251,10 +342,7 @@ async def collect():
                 stock_names[key] = name
     if not groups:
         return {}, conflicts, 0, 0
-    tracking = await np_tracking.fetch_statuses([
-        {"ttn": n, "phone": text(rs[0].get("recipient_phone"))}
-        for n, rs in groups.items()
-    ])
+    tracking = await tracking_statuses(groups)
     pending = {n: rs for n, rs in groups.items()
                if text(tracking.get(n, {}).get("code")) == "1"}
     docs = await documents_for(pending)
@@ -321,7 +409,16 @@ async def run(preview=False):
     if lock.locked():
         raise RegistryError("Перевірка реєстру вже виконується.")
     async with lock:
-        ready, skipped, already, total = await collect()
+        try:
+            ready, skipped, already, total = await collect()
+        except RegistryError as e:
+            log.warning("Lana registry read stopped: %s", e)
+            raise
+        except Exception as e:
+            import traceback
+            frame = traceback.extract_tb(e.__traceback__)[-1]
+            log.warning("Lana registry unexpected failure: %s in %s:%d", type(e).__name__, frame.name, frame.lineno)
+            raise RegistryError(f"Помилка перевірки: {type(e).__name__} ({frame.name}:{frame.lineno}). Реєстр не створено.") from None
         lines = [f"Lana: перевірено {total} унікальних ТТН.",
                  f"Уже в реєстрах (серед непереданих): {already}.",
                  f"Готові до реєстру: {len(ready)}.",

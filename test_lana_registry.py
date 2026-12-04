@@ -118,5 +118,49 @@ class WriteTests(unittest.IsolatedAsyncioTestCase):
             call.assert_not_awaited()
 
 
+
+class LiveReadTests(unittest.IsolatedAsyncioTestCase):
+    async def test_tracking_without_customer_phones(self):
+        with patch("novaposhta._call", new_callable=AsyncMock, return_value=[
+                {"Number": A, "StatusCode": 1}]) as call:
+            out = await lr.tracking_statuses({A: [{"recipient_phone": "bad"}]})
+            self.assertEqual(out[A]["code"], "1")
+            call.assert_awaited_once_with("TrackingDocument", "getStatusDocuments",
+                                          {"Documents": [{"DocumentNumber": A}]})
+
+    async def test_exact_lookup_filters_unrelated_documents(self):
+        with patch("novaposhta._call", new_callable=AsyncMock, return_value=[
+                doc(IntDocNumber=A), doc(IntDocNumber=B)]) as call:
+            out = await lr.documents_for({A: [row()]})
+            self.assertEqual(set(out), {A})
+            self.assertEqual(call.await_count, 1)
+            props = call.await_args.args[2]
+            self.assertEqual(props["IntDocNumber"], A)
+            self.assertEqual(props["GetFullList"], "0")
+
+    async def test_transient_read_retries(self):
+        with patch("novaposhta._call", new_callable=AsyncMock,
+                   side_effect=[lr.np.NPError("Too many requests"), []]) as call, \
+             patch("lana_registry.asyncio.sleep", new_callable=AsyncMock):
+            self.assertEqual(await lr.np_read("InternetDocument", "getDocumentList", {}), [])
+            self.assertEqual(call.await_count, 2)
+
+    async def test_provider_error_has_method_and_no_key(self):
+        with patch("np_store.get", return_value="secret-key-test"), \
+             patch("novaposhta._call", new_callable=AsyncMock,
+                   side_effect=lr.np.NPError("DateTimeFrom is not valid secret-key-test")) as call:
+            with self.assertRaisesRegex(lr.RegistryError, "getDocumentList: DateTimeFrom is not valid") as cm:
+                await lr.np_read("InternetDocument", "getDocumentList", {})
+            self.assertNotIn("secret-key-test", str(cm.exception))
+            self.assertEqual(call.await_count, 1)
+
+    async def test_preview_failure_does_not_write(self):
+        with patch("lana_registry.collect", new_callable=AsyncMock, side_effect=TypeError("private")), \
+             patch("lana_registry.create_registry", new_callable=AsyncMock) as write:
+            with self.assertRaisesRegex(lr.RegistryError, "TypeError"):
+                await lr.run(preview=True)
+            write.assert_not_awaited()
+
+
 if __name__ == "__main__":
     unittest.main()
