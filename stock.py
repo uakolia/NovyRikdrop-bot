@@ -262,7 +262,7 @@ async def available(user_id, article: str) -> int | None:
 async def order_limit(user_id, article: str) -> int | None:
     """Передзамовлення — облік, а не ліміт продажу. Складський залишок — ліміт."""
     row = await row_for(user_id, article)
-    return None if row is not None else sheet_stock(article)
+    return None if row is not None or article_key.canon(article) == article_key.canon("Cr6custom-280") else sheet_stock(article)
 
 
 def balance_label(left: int, personal: bool) -> str:
