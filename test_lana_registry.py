@@ -237,6 +237,19 @@ class LiveReadTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CountTests(unittest.IsolatedAsyncioTestCase):
+    async def test_history_hidden_in_both_registry_reports(self):
+        C = "20400000000003"
+        for scope in ("lana", "other"):
+            with patch("lana_registry.collect", new_callable=AsyncMock,
+                       return_value=({A: doc()}, {B: "не очікує передачі НП (код 9)",
+                           C: "не очікує передачі НП (код ?)"}, 0, 3)):
+                lines = await lr.run(preview=True, scope=scope)
+            report = "\n".join(lines)
+            self.assertNotIn(B, report)
+            self.assertIn(C, report)
+            self.assertIn("перевірено 2 унікальних ТТН", report)
+            self.assertIn("Пропущено ТТН: 1.", report)
+
     async def test_malformed_rows_reported_separately(self):
         with patch("lana_registry.collect", new_callable=AsyncMock,
                    return_value=({A: doc()}, {B: "конфлікт", "Замовлення №5": "некоректний номер"}, 0, 2)) as collect:

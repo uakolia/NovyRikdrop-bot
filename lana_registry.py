@@ -397,6 +397,15 @@ async def create_registry(ready, scope='lana'):
             "unexpected": unexpected}
 
 
+def is_historical_status(reason):
+    match = re.fullmatch(r"не очікує передачі НП \(код (\d+)\)", reason)
+    # Known carrier states after handover or cancellation, not unknown codes.
+    return bool(match and match.group(1) in {
+        "2", "4", "5", "6", "7", "8", "9", "10", "11", "12",
+        "41", "101", "102", "103", "104", "105", "106", "111", "112"
+    })
+
+
 async def run(preview=False, scope='lana'):
     if scope not in ('lana', 'other'):
         raise RegistryError('Невідома група реєстру.')
@@ -415,7 +424,12 @@ async def run(preview=False, scope='lana'):
             log.warning("Lana registry unexpected failure: %s in %s:%d", type(e).__name__, frame.name, frame.lineno)
             raise RegistryError(f"Помилка перевірки: {type(e).__name__} ({frame.name}:{frame.lineno}). Реєстр не створено.") from None
         label = "Lana" if scope == "lana" else "Дропшипери (крім Lana)"
+        # Historical shipped/received shipments are not actionable here.
+        # Keep unknown tracking results and ownership/description failures visible.
+        skipped = {n: reason for n, reason in skipped.items()
+                   if not is_historical_status(reason)}
         skipped_ttns = sum(is_ttn(n) for n in skipped)
+        total = len(ready) + already + skipped_ttns
         lines = [f"{label}: перевірено {total} унікальних ТТН.",
                  f"Уже в реєстрах (серед непереданих): {already}.",
                  f"Готові до реєстру: {len(ready)}.",
