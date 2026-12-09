@@ -72,6 +72,8 @@ def variants_kb(cat_idx: int, model_idx: int, user_id: int | None = None):
         left = stock.cached_available(user_id, v["article"])
         if left is not None:
             label += " · " + stock.balance_label(left, stock.has_row(user_id, v["article"]))
+        if stock.preorder_required(v["article"], left, 1):
+            label += " · Передзамовлення"
         rows.append([InlineKeyboardButton(text=label, callback_data=f"var:{i}")])
     rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="back:variant"),
                  InlineKeyboardButton(text="✖️ Скасувати", callback_data="order:cancel")])

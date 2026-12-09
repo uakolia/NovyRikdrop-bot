@@ -259,17 +259,36 @@ async def available(user_id, article: str) -> int | None:
     return _int(row.get("available"))
 
 
-async def order_limit(user_id, article: str) -> int | None:
-    """Передзамовлення — облік, а не ліміт продажу. Складський залишок — ліміт."""
-    row = await row_for(user_id, article)
-    # Lana may sell any tree as a preorder, even without a personal stock row.
-    import os
+PREORDER_WARNING = ("Уточніть у менеджера, чи приймає фабрика передзамовлення "
+                    "на цю модель та розмір.")
+PREORDER_COMMENT = "ПЕРЕДЗАМОВЛЕННЯ — уточнити можливість виготовлення на фабриці"
+
+
+def preorder_allowed(article: str) -> bool:
+    """Будь-яка ялинка з каталогу доступна для передзамовлення всім партнерам."""
     import catalog
-    lana_id = (os.getenv("WALLET_LANA_ID") or "").strip()
     item = catalog.by_article(article)
-    if lana_id.isdigit() and str(user_id) == lana_id and item and "ялинки" in catalog.category_of(item).casefold():
+    return bool(item and "ялинки" in catalog.category_of(item).casefold())
+
+
+def preorder_required(article: str, left: int | None, qty: int) -> bool:
+    if not preorder_allowed(article):
+        return False
+    if left is not None:
+        return qty > max(0, left)
+    # Відсутність числа не означає нуль. Позначаємо лише явне передзамовлення.
+    import catalog
+    item = catalog.by_article(article) or {}
+    text = " ".join(str(item.get("stock_text") or "").casefold().split())
+    return "передзамовлення" in text or "під замовлення" in text or text.startswith("очікується")
+
+
+async def order_limit(user_id, article: str) -> int | None:
+    """Ялинки — з передзамовленням; для інших товарів старі складські ліміти."""
+    if preorder_allowed(article):
         return None
-    return None if row is not None or article_key.canon(article) == article_key.canon("Cr6custom-280") else sheet_stock(article)
+    row = await row_for(user_id, article)
+    return None if row is not None else sheet_stock(article)
 
 
 def balance_label(left: int, personal: bool) -> str:

@@ -180,9 +180,12 @@ async def show_cart(target, state: FSMContext):
         price = cart_price(uid, it)
         lines.append(f"{i + 1}. {name} — {catalog.size_label(v)}\n"
                      f"    <code>{it['article']}</code> × {it['qty']} = "
-                     f"{price:,} грн".replace(",", " "))
+                     f"{price:,} грн".replace(",", " ")
+                     + (" · Передзамовлення" if it.get("preorder") else ""))
         buttons.append({"idx": i,
                         "label": f"{name} × {it['qty']}"[:40]})
+    if any(it.get("preorder") for it in cart):
+        lines.append("\n⚠️ <b>Передзамовлення.</b> " + stock.PREORDER_WARNING)
     lines.append(f"\n💰 <b>Разом: {cart_total(uid, cart):,} грн</b>"
                  .replace(",", " "))
     lines.append(f"\nУсі позиції поїдуть однією накладною, місць: "
@@ -238,6 +241,9 @@ async def show_qty(target, state: FSMContext):
             left_line = f"Доступно: <b>{left} шт</b>\n"
         if in_cart:
             left_line += f"У кошику вже: {in_cart} шт\n"
+    if stock.preorder_required(v["article"], left, in_cart + 1):
+        left_line += ("\n⚠️ <b>Доступне передзамовлення.</b> "
+                      + stock.PREORDER_WARNING + "\n\n")
     await _send(target,
                 f"🌲 <b>{catalog.product_name(_uid(target), v)}</b> — "
                 f"{catalog.size_label(v)}\n"
@@ -434,6 +440,8 @@ async def cart_lines(user_id, cart) -> list[str]:
         if left is not None:
             label = "залишок передзамовлення" if stock.has_row(user_id, it["article"]) else "доступно"
             line += f" ({label}: {left} шт)"
+        if it.get("preorder"):
+            line += " · <b>Передзамовлення</b>"
         if it.get("unit_sale_price"):
             unit = int(it["unit_sale_price"])
             line += f"\n    Продаж: {unit} грн/шт.; сума: {unit*int(it['qty'])} грн"
@@ -441,8 +449,19 @@ async def cart_lines(user_id, cart) -> list[str]:
     return out
 
 
+async def mark_preorders(user_id, cart) -> list[dict]:
+    """Зберігаємо підтверджені позначки й виявляємо нові передзамовлення."""
+    updated = [dict(it) for it in cart]
+    for it in updated:
+        if not it.get("preorder"):
+            left = await stock.available(user_id, it["article"])
+            if stock.preorder_required(it["article"], left, int(it["qty"])):
+                it["preorder"] = True
+    return updated
+
+
 async def cart_shortage(user_id, cart) -> list[dict]:
-    """Перевіряємо лише складські ліміти; персональний баланс може бути від'ємним."""
+    """Перевіряємо складські ліміти товарів, для яких передзамовлення недоступне."""
     short = []
     for it in cart:
         left = await stock.order_limit(user_id, it["article"])
@@ -469,6 +488,9 @@ async def show_confirm(target, state: FSMContext):
                          for i, c in enumerate(cart)]))
         return
 
+    cart = await mark_preorders(uid, cart)
+    await state.update_data(cart=cart)
+    data = dict(data, cart=cart)
     wallet_markup = None
     if data.get("payment") == wallet_checkout.PAYMENT:
         result = await wallet_checkout.confirmation(target,state,data,cart)
@@ -478,6 +500,8 @@ async def show_confirm(target, state: FSMContext):
     total = f"{cart_total(uid, cart):,}".replace(",", " ")
     lines = ["📋 <b>Перевірте замовлення</b>\n"]
     lines += await cart_lines(uid, cart)
+    if any(it.get("preorder") for it in cart):
+        lines.append("\n⚠️ <b>Передзамовлення.</b> " + stock.PREORDER_WARNING)
     tail = (f"\nУсі позиції поїдуть однією накладною, місць: "
             f"{_cart_places(cart)}."
             if len(cart) > 1 else "")
@@ -611,8 +635,11 @@ async def pick_variant(cb: CallbackQuery, state: FSMContext):
 
 
 @router.callback_query(F.data.startswith("qty:"), Order.qty)
+@router.callback_query(F.data.startswith("preqty:"), Order.qty)
 async def pick_qty(cb: CallbackQuery, state: FSMContext):
     qty = int(cb.data.split(":")[1])
+    if not 1 <= qty <= 5:
+        return await cb.answer("Некоректна кількість", show_alert=True)
     data = await state.get_data()
     article = data["article"]
     cart = cart_of(data)
@@ -630,7 +657,23 @@ async def pick_qty(cb: CallbackQuery, state: FSMContext):
                  for i, c in enumerate(cart)]) if cart else kb.main_menu())
         return
 
-    await state.update_data(cart=cart_add(cart, article, qty))
+    available = await stock.available(cb.from_user.id, article)
+    preorder = stock.preorder_required(article, available, already + qty)
+    if preorder and not cb.data.startswith("preqty:"):
+        await cb.answer()
+        await _send(cb, "⚠️ <b>Передзамовлення</b>\n\n"
+                    "Обраної кількості немає в наявності.\n"
+                    + stock.PREORDER_WARNING,
+                    reply_markup=_back_kb("qty", [[InlineKeyboardButton(
+                        text="Оформити передзамовлення", callback_data=f"preqty:{qty}")]]))
+        return
+    cart = cart_add(cart, article, qty)
+    if preorder:
+        key = article_key.canon(article)
+        for it in cart:
+            if article_key.canon(it["article"]) == key:
+                it["preorder"] = True
+    await state.update_data(cart=cart)
     await show_cart(cb, state)
     await cb.answer()
 
@@ -983,6 +1026,12 @@ async def confirm_order(cb: CallbackQuery, state: FSMContext):
         await cb.message.edit_text(stock.not_enough_text(short))
         await cb.answer()
         return
+    updated = await mark_preorders(cb.from_user.id, cart)
+    if updated != cart:
+        await state.update_data(cart=updated)
+        await show_confirm(cb, state)
+        await cb.answer()
+        return
     due = payment.due_amount(cart_total(cb.from_user.id, cart),
                              data.get("cod_amount"))
     if due > 0:
@@ -1072,7 +1121,8 @@ async def _finalize_inner(target, state: FSMContext, *, proof_file_id,
             "size": catalog.size_label(v),
             "qty": qty,
             "price_drop": int(catalog.drop_price(v, user.id) * qty),
-            "comment": order_pricing.sale_comment(it["unit_sale_price"], qty),
+            "comment": (order_pricing.sale_comment(it["unit_sale_price"], qty)
+                        + ("; " + stock.PREORDER_COMMENT if it.get("preorder") else "")),
         })
     rows = orders.new_rows(items, **common)
     if not create_ttn:
