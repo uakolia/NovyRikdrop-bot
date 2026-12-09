@@ -129,7 +129,9 @@ def prepare_rows(flow,user,data,cart,no,tx,debit):
             raise WalletError("Перевірте позиції замовлення")
         items.append(dict(article=v["article"],product=v["model_ua"],size=flow.catalog.size_label(v),
             qty=qty,price_drop=int(flow.catalog.drop_price(v,user.id)*qty),
-            comment=order_pricing.sale_comment(it["unit_sale_price"],qty)+f"\n{marker(tx)}; списано за все замовлення: {debit} грн."))
+            comment=(order_pricing.sale_comment(it["unit_sale_price"],qty)
+                     + ("; " + stock.PREORDER_COMMENT if it.get("preorder") else "")
+                     + f"\n{marker(tx)}; списано за все замовлення: {debit} грн.")))
     rows=orders.new_rows(items,**common)
     for r in rows:
         r["status"]="ТТН НЕ створено" if config.NP_AUTO_TTN else "нове"
@@ -224,6 +226,10 @@ async def _confirm_locked(cb,state,flow):
     if short:
         return await cb.message.answer(stock.not_enough_text(short),reply_markup=flow.kb.cart_kb(
             [{"idx":i,"label":f"{it['article']} × {it['qty']}"} for i,it in enumerate(cart)]))
+    updated=await flow.mark_preorders(user.id,cart)
+    if updated != cart:
+        await state.update_data(cart=updated)
+        return await flow.show_confirm(cb,state)
     try:
         total=flow.cart_total(user.id,cart)
         cod=int(data["cod_amount"])

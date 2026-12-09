@@ -113,3 +113,44 @@ class WalletDraftTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(await store.get_state(key))
             self.assertEqual(await store.get_data(key),{})
             await store.close()
+
+class PreorderTests(unittest.IsolatedAsyncioTestCase):
+    async def test_all_partners_can_preorder_any_tree_but_not_accessories(self):
+        trees = {"A": {"article": "A", "model_ua": "Грандія Преміум", "stock_sheet": 0},
+                 "B": {"article": "B", "model_ua": "Грандія Преміум", "stock_sheet": 3},
+                 "WR-A": {"article": "WR-A", "model_ua": "Вінок", "stock_sheet": 0}}
+        with patch.object(flow.catalog, "by_article", side_effect=trees.get), patch.object(flow.stock, "row_for", new=AsyncMock(return_value=None)):
+            for uid in (123, 456):
+                self.assertIsNone(await flow.stock.order_limit(uid, "A"))
+                self.assertEqual(await flow.stock.order_limit(uid, "WR-A"), 0)
+            self.assertTrue(flow.stock.preorder_required("A", 0, 1))
+            self.assertTrue(flow.stock.preorder_required("A", -1, 1))
+            self.assertFalse(flow.stock.preorder_required("B", 3, 3))
+            self.assertTrue(flow.stock.preorder_required("B", 3, 4))
+            self.assertFalse(flow.stock.preorder_required("WR-A", 0, 1))
+            self.assertFalse(flow.stock.preorder_required("A", None, 1))
+
+    async def test_out_of_stock_qty_requires_preorder_button(self):
+        item = {"article": "A", "model_ua": "Грандія Преміум", "stock_sheet": 0}
+        cb = SimpleNamespace(data="qty:1", from_user=SimpleNamespace(id=42), answer=AsyncMock())
+        state = SimpleNamespace(get_data=AsyncMock(return_value={"article": "A", "cart": []}), update_data=AsyncMock())
+        with patch.object(flow.catalog, "by_article", return_value=item), patch.object(flow.stock, "available", new=AsyncMock(return_value=0)), patch.object(flow, "_send", new=AsyncMock()) as send, patch.object(flow, "show_cart", new=AsyncMock()) as show_cart:
+            await flow.pick_qty(cb, state)
+            state.update_data.assert_not_awaited()
+            self.assertIn(flow.stock.PREORDER_WARNING, send.await_args.args[1])
+            button = send.await_args.kwargs["reply_markup"].inline_keyboard[0][0]
+            self.assertEqual(button.callback_data, "preqty:1")
+            cb.data = button.callback_data
+            await flow.pick_qty(cb, state)
+            state.update_data.assert_awaited_once_with(cart=[{"article": "A", "qty": 1, "preorder": True}])
+            show_cart.assert_awaited_once()
+
+    async def test_confirmation_marks_ai_or_newly_unavailable_tree(self):
+        item = {"article": "A", "model_ua": "Грандія Преміум"}
+        cart = [{"article": "A", "qty": 2, "unit_sale_price": 1000}]
+        with patch.object(flow.catalog, "by_article", return_value=item), patch.object(flow.stock, "available", new=AsyncMock(return_value=1)):
+            marked = await flow.mark_preorders(42, cart)
+            self.assertTrue(marked[0]["preorder"])
+            self.assertNotIn("preorder", cart[0])
+        with patch.object(flow.stock, "available", new=AsyncMock(return_value=9)):
+            self.assertEqual(await flow.mark_preorders(42, marked), marked)
