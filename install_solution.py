@@ -46,7 +46,8 @@ def main():
     parser = parser.replace(old, old + " 'model_name': ('name of model', 'назва моделі', 'name'),")
     changed['catalog_parser.py'] = replace_function(parser, '_find_model_name',
         "def _find_model_name(cells, colmap):\n"
-        "    for raw in cells[:colmap['article']]:\n"
+        "    # Detailed bilingual model name is normally the last name before Article.\n"
+        "    for raw in reversed(cells[:colmap['article']]):\n"
         "        value = _clean(raw)\n"
         "        if _MODEL_RE.match(value) and not value.startswith('http') and 'грн' not in value and len(re.findall(r'\\d', value)) <= 1:\n"
         "            return value\n"

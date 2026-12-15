@@ -36,4 +36,27 @@ class SolutionTests(unittest.TestCase):
         m,_=assemble([({'title':'a','sheetId':1},[1])],lambda rows:[{'article':'Cr3-150'},{'article':'cr3-150'}])
         self.assertEqual(len(m),2)
 
+    def test_pot_model_uses_detailed_bilingual_name(self):
+        # The photo-link column can have a mixed-language short title.
+        # The second model column has the actual Ukrainian name.
+        from catalog_parser import parse_rows
+        from catalog import category_of
+        rows = [
+            ['Name of model (Click for more photo)', 'Name of model',
+             'Наявність', 'Article', 'Height, m', 'Ціна дроп 2, грн'],
+            ['Grace / Грейс in pot', 'Grace іn pot / Грейс в горщику',
+             'Наявні', 'Cr7p-60', '0,6', '1000'],
+            ['', '', 'Наявні', 'Cr7p-80', '0,8', '1200'],
+            ['', '', 'Наявні', 'Cr7p-110', '1,1', '1600'],
+            ['Ukrainian in a pot', 'Ukrainian in a pot / Українська в горщику',
+             'Наявні', 'Cr3p-80', '0,8', '1200'],
+        ]
+        items = parse_rows(rows)
+        self.assertEqual([i['article'] for i in items],
+                         ['Cr7p-60', 'Cr7p-80', 'Cr7p-110', 'Cr3p-80'])
+        self.assertEqual([i['model_ua'] for i in items[:3]],
+                         ['Грейс в горщику'] * 3)
+        self.assertEqual([category_of(i) for i in items],
+                         ['Ялинки в горщику'] * 4)
+
 if __name__=='__main__':unittest.main()
